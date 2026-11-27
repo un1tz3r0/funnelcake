@@ -99,3 +99,40 @@ def parse(text: str) -> tuple[list[R.Rule], list[ParseError]]:
             continue
         rules.append(R.Rule(head[1:], matcher, remove=head[0] == '-', label=f'{lineno}: {raw.strip()}'))
     return rules, errors
+
+
+def _fmt_size(n: int) -> str:
+    for unit, mult in (('T', 1 << 40), ('G', 1 << 30), ('M', 1 << 20), ('K', 1 << 10)):
+        if n >= mult and n % mult == 0:
+            return f'{n // mult}{unit}'
+    return str(n)
+
+
+def _fmt_leaf(m: R.Matcher) -> str:
+    neg = ''
+    if isinstance(m, R.Not):
+        neg, m = '!', m.inner
+    simple = {R.Glob: 'glob', R.Name: 'name', R.Regex: 'regex', R.Under: 'under', R.Mime: 'mime'}
+    if type(m) in simple:
+        return f'{neg}{simple[type(m)]} {shlex.quote(getattr(m, "prefix", None) or m.pattern)}'
+    if isinstance(m, R.SizeAtLeast):
+        return f'{neg}size>= {_fmt_size(m.bytes)}'
+    if isinstance(m, R.SizeBelow):
+        return f'{neg}size< {_fmt_size(m.bytes)}'
+    raise ValueError(f'{type(m).__name__} has no text form yet')
+
+
+def format(rules: list[R.Rule]) -> str:  # noqa: A001 - mirrors parse()
+    """Render rules back to text. Disabled rules come out commented."""
+    width = max((len(r.set_name) for r in rules), default=0) + 1
+    lines = []
+    for r in rules:
+        parts = r.matcher.parts if isinstance(r.matcher, R.All) else (r.matcher,)
+        try:
+            body = ' & '.join(_fmt_leaf(p) for p in parts)
+        except ValueError as e:
+            lines.append(f'# (not representable as text: {e})')
+            continue
+        line = f'{"-" if r.remove else "+"}{r.set_name:<{width}} {body}'
+        lines.append(line if r.enabled else '# ' + line)
+    return '\n'.join(lines) + '\n'

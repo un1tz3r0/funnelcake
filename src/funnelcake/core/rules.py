@@ -71,8 +71,11 @@ class Name(Matcher):
 
     pattern: str
 
+    def __post_init__(self):
+        object.__setattr__(self, '_rx', re.compile(fnmatch.translate(self.pattern)))
+
     def match(self, path, facts):
-        return fnmatch.fnmatchcase(path.rsplit('/', 1)[-1], self.pattern)
+        return self._rx.match(path[path.rfind('/') + 1:]) is not None
 
 
 @dataclass(frozen=True)
@@ -104,11 +107,14 @@ class Mime(Matcher):
     pattern: str
     needs = frozenset({'mime'})
 
+    def __post_init__(self):
+        object.__setattr__(self, '_rx', re.compile(fnmatch.translate(self.pattern)))
+
     def match(self, path, facts):
         mime = facts.get(path, 'mime')
         if mime is None:
             return None
-        return fnmatch.fnmatchcase(str(mime), self.pattern)
+        return self._rx.match(mime) is not None
 
 
 @dataclass(frozen=True)
@@ -241,6 +247,8 @@ class Evaluation:
     effects: list[RuleEffect]
     #: Paths that are in no set at all: still unclassified.
     unclassified: frozenset[str] = field(default_factory=frozenset)
+    #: (facts needed, paths waiting on them), for the background scheduler.
+    pending: list[tuple[frozenset[str], frozenset[str]]] = field(default_factory=list)
 
 
 @dataclass
@@ -259,29 +267,59 @@ class Evaluator:
     def __init__(self, paths: Iterable[str], facts: Facts | None = None):
         self.paths: tuple[str, ...] = tuple(paths)
         self.facts: Facts = facts or NoFacts()
-        self._cache: dict[Matcher, tuple[frozenset[str], int]] = {}
-        # Serializes evaluations started from worker threads.
-        self.lock = threading.Lock()
+        self._cache: dict[Matcher, tuple[frozenset[str], frozenset[str]]] = {}
+        # Held while facts change and while evaluating, so the two never interleave.
+        self.lock = threading.RLock()
 
-    def invalidate(self, fact: str | None = None):
-        if fact is None:
+    def invalidate(self, facts: Iterable[str] | None = None):
+        """Forget memoized matches that depend on *facts* (all if None)."""
+        if facts is None:
             self._cache.clear()
-        else:
-            self._cache = {m: v for m, v in self._cache.items() if fact not in m.needs}
+            return
+        facts = frozenset(facts)
+        if facts:
+            self._cache = {m: v for m, v in self._cache.items() if not (facts & m.needs)}
 
-    def matches(self, matcher: Matcher) -> tuple[frozenset[str], int]:
+    def refresh(self, facts: Iterable[str], paths: Iterable[str]):
+        """Facts changed for *paths* only: re-match just those paths in every
+        memoized matcher that depends on *facts*. Cost is O(changed paths)
+        rather than O(all paths), which keeps live evaluation fast while
+        workers stream results in."""
+        facts = frozenset(facts)
+        paths = list(paths)
+        if not facts or not paths:
+            return
+        for m, (yes, pending) in list(self._cache.items()):
+            if not (facts & m.needs):
+                continue
+            yes, pending = set(yes), set(pending)
+            for p in paths:
+                r = m.match(p, self.facts)
+                if r:
+                    yes.add(p)
+                    pending.discard(p)
+                elif r is None:
+                    yes.discard(p)
+                    pending.add(p)
+                else:
+                    yes.discard(p)
+                    pending.discard(p)
+            self._cache[m] = (frozenset(yes), frozenset(pending))
+
+    def matches(self, matcher: Matcher) -> tuple[frozenset[str], frozenset[str]]:
+        """(matching paths, paths whose outcome waits on unknown facts)."""
         hit = self._cache.get(matcher)
         if hit is not None:
             return hit
-        yes, pending = [], 0
+        yes, pending = [], []
         facts = self.facts
         for p in self.paths:
             r = matcher.match(p, facts)
             if r:
                 yes.append(p)
             elif r is None:
-                pending += 1
-        result = (frozenset(yes), pending)
+                pending.append(p)
+        result = (frozenset(yes), frozenset(pending))
         self._cache[matcher] = result
         return result
 
@@ -292,6 +330,7 @@ class Evaluator:
     def _evaluate(self, rules: Iterable[Rule]) -> Evaluation:
         sets: dict[str, set[str]] = {}
         effects = []
+        pending_by_needs: dict[frozenset[str], set[str]] = {}
         for rule in rules:
             if not rule.enabled:
                 continue
@@ -305,10 +344,13 @@ class Evaluator:
                 added = frozenset(matched - target)
                 target |= added
                 removed = frozenset()
-            effects.append(RuleEffect(rule, len(matched), added, removed, pending))
+            if pending:
+                pending_by_needs.setdefault(rule.matcher.needs, set()).update(pending)
+            effects.append(RuleEffect(rule, len(matched), added, removed, len(pending)))
         frozen = {k: frozenset(v) for k, v in sets.items()}
         classified = frozenset().union(*frozen.values()) if frozen else frozenset()
-        return Evaluation(frozen, effects, frozenset(self.paths) - classified)
+        return Evaluation(frozen, effects, frozenset(self.paths) - classified,
+                          [(k, frozenset(v)) for k, v in pending_by_needs.items()])
 
 
 def diff(old: Evaluation | None, new: Evaluation) -> dict[str, SetDiff]:

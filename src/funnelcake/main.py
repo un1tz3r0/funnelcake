@@ -17,11 +17,23 @@ class FunnelcakeApplication(Adw.Application):
                          flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
                          resource_base_path='/io/github/un1tz3r0/Funnelcake')
         self.version = version
-        self._action('quit', lambda *_: self.quit(), ['<primary>q'])
+        self._action('quit', self._on_quit, ['<primary>q'])
         self._action('about', self._on_about)
-        self.set_accels_for_action('win.open-root', ['<primary>o'])
-        self.set_accels_for_action('win.pin-baseline', ['<primary>Return'])
-        self.set_accels_for_action('win.export-set', ['<primary>e'])
+        for action, accel in (('win.open-ruleset', '<primary>o'), ('win.scan-root', '<primary><shift>o'),
+                              ('win.save', '<primary>s'), ('win.save-as', '<primary><shift>s'),
+                              ('win.export-set', '<primary>e'), ('win.export-fileset', '<primary><shift>e'),
+                              ('win.show-monitor', '<primary>m'), ('window.close', '<primary>w')):
+            self.set_accels_for_action(action, [accel])
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        self.settings = Gio.Settings.new('io.github.un1tz3r0.Funnelcake')
+        self.add_action(self.settings.create_action('developer-mode'))
+
+    def _on_quit(self, *_):
+        # Close windows normally, so unsaved-changes prompts and cache flushes run.
+        for win in list(self.get_windows()):
+            win.close()
 
     def do_activate(self):
         win = self.props.active_window or FunnelcakeWindow(application=self)

@@ -71,3 +71,14 @@ def test_parse_errors_do_not_stop_other_lines():
     rules, errors = ruletext.parse("+docs name *.pdf\n+docs bogus x\nnonsense\n+big size>= 1.5M\n")
     assert [e.line for e in errors] == [2, 3]
     assert rules[-1].matcher == R.SizeAtLeast(int(1.5 * 2**20))
+
+
+def test_incremental_refresh_matches_full_rematch():
+    facts = DictFacts({})
+    e = R.Evaluator(PATHS, facts)
+    m = R.All((R.Mime('image/*'), R.Not(R.Under('/home/a/.cache'))))
+    assert e.matches(m) == (frozenset(), frozenset(set(PATHS) - {'/home/a/.cache/x.pdf'}))
+    facts.d[('/home/a/Pictures/cat.jpg', 'mime')] = 'image/jpeg'
+    facts.d[('/home/a/notes.txt', 'mime')] = 'text/plain'
+    e.refresh({'mime'}, ['/home/a/Pictures/cat.jpg', '/home/a/notes.txt'])
+    assert e.matches(m) == R.Evaluator(PATHS, facts).matches(m)

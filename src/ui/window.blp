@@ -6,185 +6,225 @@ template $FunnelcakeWindow: Adw.ApplicationWindow {
   width-request: 640;
   height-request: 400;
 
-  content: Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {
-      [start]
-      Button open_button {
-        icon-name: "folder-open-symbolic";
-        tooltip-text: _("Scan a Folder…");
-        action-name: "win.open-root";
+  content: Adw.ToastOverlay toast_overlay {
+    child: Adw.ToolbarView {
+      [top]
+      Adw.HeaderBar {
+        [start]
+        Button {
+          icon-name: "document-open-symbolic";
+          tooltip-text: _("Open Ruleset or Fileset…");
+          action-name: "win.open-ruleset";
+        }
+
+        [start]
+        Button {
+          icon-name: "folder-open-symbolic";
+          tooltip-text: _("Scan a Folder…");
+          action-name: "win.scan-root";
+        }
+
+        title-widget: Adw.WindowTitle window_title {
+          title: _("Funnelcake");
+        };
+
+        [end]
+        MenuButton {
+          primary: true;
+          icon-name: "open-menu-symbolic";
+          tooltip-text: _("Main Menu");
+          menu-model: primary_menu;
+        }
       }
 
-      title-widget: Adw.WindowTitle window_title {
-        title: _("Funnelcake");
-      };
+      content: Gtk.Paned {
+        position: 420;
+        shrink-start-child: false;
+        shrink-end-child: false;
 
-      [end]
-      MenuButton {
-        primary: true;
-        icon-name: "open-menu-symbolic";
-        tooltip-text: _("Main Menu");
-        menu-model: primary_menu;
-      }
-    }
+        start-child: Box {
+          orientation: vertical;
 
-    content: Gtk.Paned {
-      position: 420;
-      shrink-start-child: false;
-      shrink-end-child: false;
+          ScrolledWindow {
+            vexpand: true;
 
-      start-child: Box {
-        orientation: vertical;
-
-        ScrolledWindow {
-          vexpand: true;
-
-          TextView rules_view {
-            monospace: true;
-            top-margin: 12;
-            bottom-margin: 12;
-            left-margin: 12;
-            right-margin: 12;
-            wrap-mode: none;
+            TextView rules_view {
+              monospace: true;
+              top-margin: 12;
+              bottom-margin: 12;
+              left-margin: 12;
+              right-margin: 12;
+              wrap-mode: none;
+            }
           }
-        }
 
-        Label errors_label {
-          visible: false;
-          xalign: 0;
-          wrap: true;
-          margin-start: 12;
-          margin-end: 12;
-          margin-top: 6;
-          margin-bottom: 6;
+          Label errors_label {
+            visible: false;
+            xalign: 0;
+            wrap: true;
+            margin-start: 12;
+            margin-end: 12;
+            margin-top: 6;
+            margin-bottom: 6;
 
-          styles [
-            "error",
-            "caption",
-          ]
-        }
-      };
+            styles [
+              "error",
+              "caption",
+            ]
+          }
+        };
 
-      end-child: Stack content_stack {
-        StackPage {
-          name: "empty";
+        end-child: Stack content_stack {
+          StackPage {
+            name: "empty";
 
-          child: Adw.StatusPage {
-            icon-name: "folder-open-symbolic";
-            title: _("Scan a Folder");
-            description: _("Pick the root of a backed-up filesystem. Funnelcake indexes it with plocate, then the rules on the left sort every path into sets.");
+            child: Adw.StatusPage {
+              icon-name: "folder-open-symbolic";
+              title: _("Scan a Folder");
+              description: _(
+                "Pick the root of a backed-up filesystem. Funnelcake indexes it with plocate, then the rules on the left sort every path into sets."
+              );
 
-            child: Button {
-              label: _("Scan a Folder…");
-              halign: center;
-              action-name: "win.open-root";
+              child: Button {
+                label: _("Scan a Folder…");
+                halign: center;
+                action-name: "win.scan-root";
 
-              styles [
-                "pill",
-                "suggested-action",
-              ]
+                styles [
+                  "pill",
+                  "suggested-action",
+                ]
+              };
             };
-          };
-        }
+          }
 
-        StackPage {
-          name: "busy";
+          StackPage {
+            name: "busy";
 
-          child: Adw.StatusPage busy_page {
-            title: _("Indexing…");
+            child: Adw.StatusPage busy_page {
+              title: _("Indexing…");
 
-            child: Adw.Spinner {
-              width-request: 32;
-              height-request: 32;
+              child: Adw.Spinner {
+                width-request: 32;
+                height-request: 32;
+              };
             };
-          };
-        }
+          }
 
-        StackPage {
-          name: "results";
+          StackPage {
+            name: "results";
 
-          child: Adw.ToolbarView {
-            [top]
-            Box {
-              spacing: 6;
-              margin-start: 6;
-              margin-end: 6;
-              margin-top: 6;
-              margin-bottom: 6;
+            child: Adw.ToolbarView {
+              [top]
+              Box {
+                spacing: 6;
+                margin-start: 6;
+                margin-end: 6;
+                margin-top: 6;
+                margin-bottom: 6;
 
-              DropDown set_dropdown {
-                tooltip-text: _("Set");
+                DropDown set_dropdown {
+                  tooltip-text: _("Set");
+                }
+
+                Adw.ViewSwitcher {
+                  stack: results_stack;
+                  policy: wide;
+                  hexpand: true;
+                }
+
+                DropDown baseline_dropdown {
+                  tooltip-text: _("Show changes since");
+                }
               }
 
-              Adw.ViewSwitcher {
-                stack: results_stack;
-                policy: wide;
-                hexpand: true;
-              }
+              content: Adw.ViewStack results_stack {
+                Adw.ViewStackPage {
+                  name: "members";
+                  title: _("Members");
+                  icon-name: "view-list-symbolic";
 
-              DropDown baseline_dropdown {
-                tooltip-text: _("Show changes since");
-              }
-            }
+                  child: ScrolledWindow {
+                    ListView members_list {}
+                  };
+                }
 
-            content: Adw.ViewStack results_stack {
-              Adw.ViewStackPage {
-                name: "members";
-                title: _("Members");
-                icon-name: "view-list-symbolic";
+                Adw.ViewStackPage added_page {
+                  name: "added";
+                  title: _("Added");
+                  icon-name: "list-add-symbolic";
 
-                child: ScrolledWindow {
-                  ListView members_list {}
-                };
-              }
+                  child: ScrolledWindow {
+                    ListView added_list {}
+                  };
+                }
 
-              Adw.ViewStackPage added_page {
-                name: "added";
-                title: _("Added");
-                icon-name: "list-add-symbolic";
+                Adw.ViewStackPage removed_page {
+                  name: "removed";
+                  title: _("Removed");
+                  icon-name: "list-remove-symbolic";
 
-                child: ScrolledWindow {
-                  ListView added_list {}
-                };
-              }
+                  child: ScrolledWindow {
+                    ListView removed_list {}
+                  };
+                }
 
-              Adw.ViewStackPage removed_page {
-                name: "removed";
-                title: _("Removed");
-                icon-name: "list-remove-symbolic";
+                Adw.ViewStackPage {
+                  name: "rules";
+                  title: _("By Rule");
+                  icon-name: "view-list-ordered-symbolic";
 
-                child: ScrolledWindow {
-                  ListView removed_list {}
-                };
-              }
+                  child: ScrolledWindow {
+                    ListView effects_list {}
+                  };
+                }
+              };
 
-              Adw.ViewStackPage {
-                name: "rules";
-                title: _("By Rule");
-                icon-name: "view-list-ordered-symbolic";
+              [bottom]
+              Box {
+                margin-start: 12;
+                margin-end: 6;
+                margin-top: 3;
+                margin-bottom: 3;
 
-                child: ScrolledWindow {
-                  ListView effects_list {}
-                };
+                Label status_label {
+                  xalign: 0;
+                  hexpand: true;
+                  ellipsize: end;
+
+                  styles [
+                    "dim-label",
+                    "caption",
+                  ]
+                }
+
+                Button workers_button {
+                  action-name: "win.show-monitor";
+                  tooltip-text: _("Worker Monitor");
+
+                  child: Box {
+                    spacing: 6;
+
+                    Adw.Spinner workers_spinner {
+                      visible: false;
+                    }
+
+                    Label workers_label {
+                      styles [
+                        "caption",
+                        "numeric",
+                      ]
+                    }
+                  };
+
+                  styles [
+                    "flat",
+                  ]
+                }
               }
             };
-
-            [bottom]
-            Label status_label {
-              xalign: 0;
-              margin-start: 12;
-              margin-end: 12;
-              margin-top: 6;
-              margin-bottom: 6;
-
-              styles [
-                "dim-label",
-                "caption",
-              ]
-            }
-          };
-        }
+          }
+        };
       };
     };
   };
@@ -193,13 +233,42 @@ template $FunnelcakeWindow: Adw.ApplicationWindow {
 menu primary_menu {
   section {
     item {
-      label: _("Pin Current Result as Baseline");
-      action: "win.pin-baseline";
+      label: _("_Open…");
+      action: "win.open-ruleset";
     }
 
     item {
-      label: _("Export Set…");
+      label: _("_Save Ruleset");
+      action: "win.save";
+    }
+
+    item {
+      label: _("Save Ruleset _As…");
+      action: "win.save-as";
+    }
+  }
+
+  section {
+    item {
+      label: _("_Export Set as File List…");
       action: "win.export-set";
+    }
+
+    item {
+      label: _("Export _Fileset Snapshot…");
+      action: "win.export-fileset";
+    }
+  }
+
+  section {
+    item {
+      label: _("_Worker Monitor");
+      action: "win.show-monitor";
+    }
+
+    item {
+      label: _("_Developer Mode");
+      action: "app.developer-mode";
     }
   }
 
