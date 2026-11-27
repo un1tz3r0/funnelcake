@@ -49,3 +49,23 @@ configure_file(
   install: true,
   install_dir: get_option('datadir') / 'dbus-1' / 'services',
 )
+
+# Backup-drive agent (user session). The root helper's system files live in
+# mountd/ and are installed separately by tools/install-mountd.sh.
+mounter_conf = configuration_data()
+mounter_conf.set('ICON', application_id)
+mounter_desktop = configure_file(
+  input: 'io.github.un1tz3r0.Funnelcake.Mounter.desktop.in',
+  output: application_id + '.Mounter.desktop',
+  configuration: mounter_conf,
+  install: true,
+  install_dir: get_option('datadir') / 'applications',
+)
+if desktop_utils.found()
+  test('validate-mounter-desktop', desktop_utils, args: [mounter_desktop])
+endif
+xmllint = find_program('xmllint', required: false)
+if xmllint.found()
+  test('validate-polkit-policy', xmllint, args: ['--noout', files('mountd/io.github.un1tz3r0.Funnelcake.MountHelper.policy')])
+  test('validate-dbus-policy', xmllint, args: ['--noout', files('mountd/io.github.un1tz3r0.Funnelcake.MountHelper.conf')])
+endif

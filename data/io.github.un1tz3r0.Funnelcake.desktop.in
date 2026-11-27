@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Funnelcake
 Comment=Sort an old filesystem into the files worth keeping
-Exec=funnelcake
+Exec=funnelcake %F
 Icon=@APP_ID@
 Terminal=false
 Type=Application

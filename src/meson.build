@@ -31,4 +31,13 @@ configure_file(
   install_mode: 'r-xr-xr-x',
 )
 
-install_subdir('funnelcake', install_dir: pkgdatadir, exclude_directories: ['__pycache__', 'core/__pycache__'])
+install_subdir('funnelcake', install_dir: pkgdatadir, exclude_directories: ['__pycache__', 'core/__pycache__', 'mounter/__pycache__'])
+
+configure_file(
+  input: 'funnelcake-mounter.in',
+  output: 'funnelcake-mounter',
+  configuration: conf,
+  install: true,
+  install_dir: get_option('bindir'),
+  install_mode: 'r-xr-xr-x',
+)

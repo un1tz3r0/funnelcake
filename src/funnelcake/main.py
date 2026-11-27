@@ -14,7 +14,7 @@ from .window import FunnelcakeWindow  # noqa: E402
 class FunnelcakeApplication(Adw.Application):
     def __init__(self, version: str, app_id: str):
         super().__init__(application_id=app_id,
-                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
+                         flags=Gio.ApplicationFlags.HANDLES_OPEN,
                          resource_base_path='/io/github/un1tz3r0/Funnelcake')
         self.version = version
         self._action('quit', self._on_quit, ['<primary>q'])
@@ -38,6 +38,18 @@ class FunnelcakeApplication(Adw.Application):
     def do_activate(self):
         win = self.props.active_window or FunnelcakeWindow(application=self)
         win.present()
+
+    def do_open(self, files, _n_files, _hint):
+        """``funnelcake FOLDER`` (or the backup-drive agent) scans FOLDER."""
+        for f in files:
+            path = f.get_path()
+            if not path:
+                continue
+            win = next((w for w in self.get_windows()
+                        if isinstance(w, FunnelcakeWindow) and w.session is None), None)
+            win = win or FunnelcakeWindow(application=self)
+            win.present()
+            win.scan(path)
 
     def _on_about(self, *_):
         Adw.AboutDialog(
