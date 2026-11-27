@@ -1,0 +1,32 @@
+#!@PYTHON@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import gettext
+import locale
+import os
+import signal
+import sys
+
+VERSION = '@VERSION@'
+APP_ID = '@APP_ID@'
+pkgdatadir = '@pkgdatadir@'
+localedir = '@localedir@'
+
+# Prefer the uninstalled tree when running from the build directory.
+builddir = '@builddir@'
+if os.path.dirname(os.path.realpath(__file__)) == builddir:
+    pkgdatadir = builddir
+    sys.path.insert(1, '@srcdir@')
+else:
+    sys.path.insert(1, pkgdatadir)
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+locale.bindtextdomain('funnelcake', localedir)
+locale.textdomain('funnelcake')
+gettext.install('funnelcake', localedir)
+
+if __name__ == '__main__':
+    from gi.repository import Gio
+    Gio.Resource.load(os.path.join(pkgdatadir, 'funnelcake.gresource'))._register()
+
+    from funnelcake import main
+    sys.exit(main.main(VERSION, APP_ID))

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Funnelcake
+Comment=Sort an old filesystem into the files worth keeping
+Exec=funnelcake
+Icon=@APP_ID@
+Terminal=false
+Type=Application
+Categories=Utility;FileTools;GTK;
+Keywords=backup;dedupe;classify;archive;files;
+StartupNotify=true
+DBusActivatable=true

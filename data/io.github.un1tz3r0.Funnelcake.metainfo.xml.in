@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>@APP_ID@</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Funnelcake</name>
+  <summary>Sort an old filesystem into the files worth keeping</summary>
+  <description>
+    <p>
+      Funnelcake classifies every file on a backed-up filesystem into sets
+      such as documents, media, projects, settings or junk, using live-editable
+      rules over pathnames, detected file formats and extracted metadata.
+      The resulting file lists can be exported to copy only what matters.
+    </p>
+  </description>
+  <launchable type="desktop-id">@APP_ID@.desktop</launchable>
+  <developer id="io.github.un1tz3r0">
+    <name>un1tz3r0</name>
+  </developer>
+  <url type="homepage">https://github.com/un1tz3r0/funnelcake</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-11-26"/>
+  </releases>
+</component>

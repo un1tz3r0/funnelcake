@@ -1,0 +1,212 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $FunnelcakeWindow: Adw.ApplicationWindow {
+  title: _("Funnelcake");
+  width-request: 640;
+  height-request: 400;
+
+  content: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      [start]
+      Button open_button {
+        icon-name: "folder-open-symbolic";
+        tooltip-text: _("Scan a Folder…");
+        action-name: "win.open-root";
+      }
+
+      title-widget: Adw.WindowTitle window_title {
+        title: _("Funnelcake");
+      };
+
+      [end]
+      MenuButton {
+        primary: true;
+        icon-name: "open-menu-symbolic";
+        tooltip-text: _("Main Menu");
+        menu-model: primary_menu;
+      }
+    }
+
+    content: Gtk.Paned {
+      position: 420;
+      shrink-start-child: false;
+      shrink-end-child: false;
+
+      start-child: Box {
+        orientation: vertical;
+
+        ScrolledWindow {
+          vexpand: true;
+
+          TextView rules_view {
+            monospace: true;
+            top-margin: 12;
+            bottom-margin: 12;
+            left-margin: 12;
+            right-margin: 12;
+            wrap-mode: none;
+          }
+        }
+
+        Label errors_label {
+          visible: false;
+          xalign: 0;
+          wrap: true;
+          margin-start: 12;
+          margin-end: 12;
+          margin-top: 6;
+          margin-bottom: 6;
+
+          styles [
+            "error",
+            "caption",
+          ]
+        }
+      };
+
+      end-child: Stack content_stack {
+        StackPage {
+          name: "empty";
+
+          child: Adw.StatusPage {
+            icon-name: "folder-open-symbolic";
+            title: _("Scan a Folder");
+            description: _("Pick the root of a backed-up filesystem. Funnelcake indexes it with plocate, then the rules on the left sort every path into sets.");
+
+            child: Button {
+              label: _("Scan a Folder…");
+              halign: center;
+              action-name: "win.open-root";
+
+              styles [
+                "pill",
+                "suggested-action",
+              ]
+            };
+          };
+        }
+
+        StackPage {
+          name: "busy";
+
+          child: Adw.StatusPage busy_page {
+            title: _("Indexing…");
+
+            child: Adw.Spinner {
+              width-request: 32;
+              height-request: 32;
+            };
+          };
+        }
+
+        StackPage {
+          name: "results";
+
+          child: Adw.ToolbarView {
+            [top]
+            Box {
+              spacing: 6;
+              margin-start: 6;
+              margin-end: 6;
+              margin-top: 6;
+              margin-bottom: 6;
+
+              DropDown set_dropdown {
+                tooltip-text: _("Set");
+              }
+
+              Adw.ViewSwitcher {
+                stack: results_stack;
+                policy: wide;
+                hexpand: true;
+              }
+
+              DropDown baseline_dropdown {
+                tooltip-text: _("Show changes since");
+              }
+            }
+
+            content: Adw.ViewStack results_stack {
+              Adw.ViewStackPage {
+                name: "members";
+                title: _("Members");
+                icon-name: "view-list-symbolic";
+
+                child: ScrolledWindow {
+                  ListView members_list {}
+                };
+              }
+
+              Adw.ViewStackPage added_page {
+                name: "added";
+                title: _("Added");
+                icon-name: "list-add-symbolic";
+
+                child: ScrolledWindow {
+                  ListView added_list {}
+                };
+              }
+
+              Adw.ViewStackPage removed_page {
+                name: "removed";
+                title: _("Removed");
+                icon-name: "list-remove-symbolic";
+
+                child: ScrolledWindow {
+                  ListView removed_list {}
+                };
+              }
+
+              Adw.ViewStackPage {
+                name: "rules";
+                title: _("By Rule");
+                icon-name: "view-list-ordered-symbolic";
+
+                child: ScrolledWindow {
+                  ListView effects_list {}
+                };
+              }
+            };
+
+            [bottom]
+            Label status_label {
+              xalign: 0;
+              margin-start: 12;
+              margin-end: 12;
+              margin-top: 6;
+              margin-bottom: 6;
+
+              styles [
+                "dim-label",
+                "caption",
+              ]
+            }
+          };
+        }
+      };
+    };
+  };
+}
+
+menu primary_menu {
+  section {
+    item {
+      label: _("Pin Current Result as Baseline");
+      action: "win.pin-baseline";
+    }
+
+    item {
+      label: _("Export Set…");
+      action: "win.export-set";
+    }
+  }
+
+  section {
+    item {
+      label: _("_About Funnelcake");
+      action: "app.about";
+    }
+  }
+}
