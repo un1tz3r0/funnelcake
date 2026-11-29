@@ -73,66 +73,17 @@ meson setup _build --prefix ~/.local --reconfigure && meson install -C _build   
 
 ## Backup drives
 
-`funnelcake-mounter` runs in the background from login and watches for
-backups of old systems on removable disks:
-
-- **ZFS pools**, including Ubuntu's encrypted root: a LUKS-encrypted
-  `POOL/keystore` zvol holding the raw key for the pool. When every disk of
-  a pool is present, it asks for the passphrase, opens the keystore, loads
-  the key **from the backup's own keystore** (never from
-  `/run/keystore/...`, which is where the host keeps *its* key), closes the
-  keystore again and mounts the tree.
-- **LUKS volumes** (Ubuntu's "encrypt with LVM" layout and plain LUKS): it
-  unlocks the volume, activates its LVM volume group (restricted to that
-  device), finds the root filesystem and mounts the rest where the backup's
-  own `/etc/fstab` puts them.
-
-Everything is mounted **read-only** by default, with no journal or ZIL
-replay, under `/mnt/NAME`:
-
-- A pool whose name clashes with one in use (a backup `rpool` on an
-  Ubuntu-on-ZFS host) is imported as `rpool-HOSTNAME`, taken from the
-  pool label.
-- Mount points that already begin with `/POOL` or `/mnt/POOL` are not
-  prefixed again.
-- Only the active boot environment is mounted. Others can be added from the
-  unlock dialog, and appear as `/mnt/NAME@ENV`.
-- Datasets whose mount point another dataset already took go to
-  `/mnt/NAME@alt/`.
-
-Passphrases can be remembered in the GNOME keyring until logout, for an
-hour, a day, a week or forever. **Eject** stops programs using the drive
-(after asking), unmounts it, exports the pool and closes LVM and LUKS. If a
-drive is unplugged while mounted, it offers the same cleanup. Pools are
-imported with `failmode=continue`, so I/O on a vanished disk fails instead
-of hanging. **Scan with Funnelcake** opens the mounted tree in the main app.
-
-Mounting needs root, so the work is done by a small system D-Bus service,
-`funnelcake-mountd`. It is started on demand by systemd and authorizes each
-call with polkit. The defaults match udisks2: the user at the console may
-mount read-only and eject; writable mounts and stopping other users'
-programs ask for an administrator password. It is installed separately,
-from root-owned copies of its code:
-
-```sh
-sudo tools/install-mountd.sh            # or: ... uninstall
-```
-
-For development, `python3 -m funnelcake.mounter.helper --fake all --base /tmp/mnt`
-(from `src/`) simulates a ZFS disk and a LUKS+LVM disk on the session bus;
-run the agent with `FUNNELCAKE_MOUNTD_BUS=session`. `kill -USR2` the helper to
-unplug the disks, `-USR1` to plug them back in.
+The backup-drive automounter that used to live here is now its own project,
+[systemd-crypt-automount](https://github.com/un1tz3r0/systemd-crypt-automount).
+Its **Scan with Funnelcake** button opens a mounted backup here.
 
 ## Layout
 
 ```
 src/funnelcake/core/   GTK-free engine: rules, ruletext, ruleset, fileset, locate, store, scheduler, session, detect, hashing, handlers
 src/funnelcake/        Adw.Application, main window, worker monitor
-src/funnelcake/mounter/ backup-drive helper (root, no GTK: api, model, ops, helper) and agent (GTK)
 src/ui/*.blp           Blueprint UI, compiled into a GResource
 data/                  desktop files, metainfo, GSettings schema, D-Bus service, icon
-data/mountd/           system bus policy, activation file, systemd unit, polkit actions
-tools/install-mountd.sh installs the root helper
 tests/                 pytest for the core
 ```
 

@@ -10,10 +10,5 @@
       <summary>Background worker threads</summary>
       <description>0 picks automatically. Use 1-2 for spinning hard disks, where parallel reads thrash.</description></key>
     <key name="last-project" type="s"><default>''</default><summary>Path of the last opened rules project</summary></key>
-    <key name="mounter-autostart" type="b"><default>true</default>
-      <summary>Start the backup-drive agent at login</summary></key>
-    <key name="mounter-auto-prompt" type="b"><default>true</default>
-      <summary>Offer to unlock backup drives when they are plugged in</summary>
-      <description>Unencrypted backups are mounted read-only without asking.</description></key>
   </schema>
 </schemalist>

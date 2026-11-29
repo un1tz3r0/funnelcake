@@ -1,5 +1,0 @@
-[D-BUS Service]
-Name=io.github.un1tz3r0.Funnelcake.MountHelper
-Exec=/bin/false
-User=root
-SystemdService=funnelcake-mountd.service
