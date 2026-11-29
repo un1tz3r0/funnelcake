@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import locate
-from .rules import Evaluation, Evaluator, Rule
+from .program import Evaluation, Evaluator, Statement
 from .scheduler import INTERACTIVE, SWEEP, Scheduler
 from .store import FactStore
 
@@ -43,7 +43,7 @@ class Session:
         # Verify every row (and learn size/kind) in the background.
         self.scheduler.request(self.paths, {'size'}, SWEEP)
 
-    def evaluate(self, rules: list[Rule], baseline: list[Rule]) -> Result:
+    def evaluate(self, rules: list[Statement], baseline: list[Statement]) -> Result:
         """Evaluate *rules* and *baseline* against the same, freshly drained
         facts, so their diff reflects only the rule edits and never facts that
         arrived in between. Then queue whatever facts either is waiting on."""

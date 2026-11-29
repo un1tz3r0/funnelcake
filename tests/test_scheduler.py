@@ -5,7 +5,8 @@ import time
 
 import pytest
 
-from funnelcake.core import detect, ruletext
+from funnelcake.core import detect
+from funnelcake.core import program as P
 from funnelcake.core.session import Session
 
 PNG_1PX = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')
@@ -34,16 +35,19 @@ def settle(session, rules, baseline=(), timeout=10):
         time.sleep(0.05)
 
 
+BIG = P.Rule([P.SizeCompare('>=', 4096)], [P.Action(P.ADD, ('big',))])
+
+
 def test_pending_facts_get_computed(tree):
     s = Session(str(tree), workers=3)
     try:
-        rules, _ = ruletext.parse('+media mime image/*\n+big size>= 4K\n')
+        rules = [P.Rule([P.MimeMatch('image/*')], [P.Action(P.ADD, ('media',))], kinds='file'), BIG]
         first = s.evaluate(rules, [])
         assert first.current.pending  # nothing known yet
         res = settle(s, rules)
-        assert res.current.sets['big'] == {'/home/a/big.bin'}
+        assert res.current.tags['big'] == {'/home/a/big.bin'}
         if detect.available():
-            assert res.current.sets['media'] == {'/home/a/Pictures/x.png'}
+            assert res.current.tags['media'] == {'/home/a/Pictures/x.png'}
         assert s.scheduler.stats['stat'].count >= 3
     finally:
         s.close()
@@ -52,23 +56,23 @@ def test_pending_facts_get_computed(tree):
 def test_baseline_diff_ignores_fact_arrival(tree):
     s = Session(str(tree), workers=2)
     try:
-        saved, _ = ruletext.parse('+big size>= 4K\n')
-        edited, _ = ruletext.parse('+big size>= 4K\n+big name notes.txt\n')
+        saved = [BIG]
+        edited = [BIG, P.Rule([P.NameMatch('notes.txt')], [P.Action(P.ADD, ('big',))])]
         res = settle(s, edited, saved)
-        added = res.current.sets['big'] - res.baseline.sets['big']
+        added = res.current.tags['big'] - res.baseline.tags['big']
         assert added == {'/home/a/notes.txt'}
     finally:
         s.close()
 
 
 def test_cache_persists_across_sessions(tree):
-    rules, _ = ruletext.parse('+big size>= 4K\n')
+    rules = [BIG]
     s = Session(str(tree), workers=2)
     settle(s, rules)
     s.close()
     s2 = Session(str(tree), workers=2, reindex=False)
     try:
         # Known immediately from SQLite, before any worker runs.
-        assert s2.evaluate(rules, []).current.sets['big'] == {'/home/a/big.bin'}
+        assert s2.evaluate(rules, []).current.tags['big'] == {'/home/a/big.bin'}
     finally:
         s2.close()

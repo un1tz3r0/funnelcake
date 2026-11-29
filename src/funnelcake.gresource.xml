@@ -2,5 +2,6 @@
 <gresources>
   <gresource prefix="/io/github/un1tz3r0/Funnelcake">
     <file preprocess="xml-stripblanks">ui/window.ui</file>
+    <file alias="style.css">ui/style.css</file>
   </gresource>
 </gresources>

@@ -1,24 +1,40 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Saving and loading rulesets: ``.ruleset.toml`` (default), ``.json``, ``.yaml``.
 
-On disk a ruleset is a versioned document::
+On disk a ruleset is a versioned document. Statements nest through
+``children``::
 
     format = "funnelcake-ruleset"
-    version = 1
+    version = 2
     name = "old laptops"
 
     [[roots]]
     path = "/mnt/oldlaptop"
 
     [[rules]]
-    set = "junk"
-    action = "add"            # or "remove"
-    match = { regex = "/\\\\.cache(/|$)" }
+    kinds = "dir"                                   # any | file | dir
+    when = [{ name = ".git" }]
+    do = [{ add = ["repo"], target = "..", scope = "both" }]
 
-Matchers serialize as one-key tables: ``{glob = ...}``, ``{name = ...}``,
-``{regex = ...}``, ``{under = ...}``, ``{mime = ...}``,
-``{size_at_least = N}``, ``{size_below = N}``, ``{not = M}``,
-``{all = [M, ...]}``, ``{any = [M, ...]}``.
+    [[rules]]
+    type = "group"
+    note = "Settings"
+
+    [[rules.children]]
+    when = [{ path = "**/.config/**" }]
+    do = [{ add = ["settings"] }]
+
+Conditions are one-key tables plus options: ``{name = P}`` and
+``{path = P}`` (with ``syntax = "regex"``, ``anchored = false``),
+``{mime = P}``, ``{tagged = [T, ...], mode = "all"}``,
+``{size_at_least = N}``, ``{size_below = N}``, ``{all = [C, ...]}``,
+``{any = [C, ...]}``; any of them may say ``negate = true``. Actions are
+``{add = [T, ...]}``, ``{remove = [T, ...]}``, ``{clear = true}`` or
+``{stop = true}``, with optional ``target`` (default ".") and ``scope``
+(self | contents | both).
+
+Version 1 rulesets (``+set``/``-set`` rules over flat matchers) are
+converted on load.
 """
 
 from __future__ import annotations
@@ -28,78 +44,204 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import rules as R
+from . import program as P
 
 FORMAT = 'funnelcake-ruleset'
-VERSION = 1
-
-_LEAVES = {
-    'glob': (R.Glob, 'pattern'), 'name': (R.Name, 'pattern'), 'regex': (R.Regex, 'pattern'),
-    'under': (R.Under, 'prefix'), 'mime': (R.Mime, 'pattern'),
-    'size_at_least': (R.SizeAtLeast, 'bytes'), 'size_below': (R.SizeBelow, 'bytes'),
-}
-_LEAF_KEY = {cls: (key, attr) for key, (cls, attr) in _LEAVES.items()}
+VERSION = 2
 
 
 @dataclass
 class Ruleset:
-    rules: list[R.Rule] = field(default_factory=list)
+    rules: list[P.Statement] = field(default_factory=list)
     roots: list[str] = field(default_factory=list)
     name: str = ''
 
 
-# -- matcher <-> plain data --------------------------------------------------
+# -- conditions <-> plain data -------------------------------------------------
 
-def matcher_to_data(m: R.Matcher) -> dict:
-    if type(m) in _LEAF_KEY:
-        key, attr = _LEAF_KEY[type(m)]
-        return {key: getattr(m, attr)}
-    if isinstance(m, R.Not):
-        return {'not': matcher_to_data(m.inner)}
-    if isinstance(m, R.All):
-        return {'all': [matcher_to_data(p) for p in m.parts]}
-    if isinstance(m, R.Any):
-        return {'any': [matcher_to_data(p) for p in m.parts]}
-    raise TypeError(f'cannot serialize {m!r}')
+def cond_to_data(c: P.Condition) -> dict:
+    if isinstance(c, (P.NameMatch, P.PathMatch)):
+        d = {'name' if isinstance(c, P.NameMatch) else 'path': c.pattern}
+        if c.syntax != 'glob':
+            d['syntax'] = c.syntax
+        if not c.anchored:
+            d['anchored'] = False
+    elif isinstance(c, P.MimeMatch):
+        d = {'mime': c.pattern}
+    elif isinstance(c, P.SizeCompare):
+        d = {'size_at_least' if c.op == '>=' else 'size_below': c.bytes}
+    elif isinstance(c, P.Tagged):
+        d = {'tagged': list(c.tags)}
+        if c.mode != 'any':
+            d['mode'] = c.mode
+    elif isinstance(c, P.KindIs):
+        d = {'kind': c.kind}
+    elif isinstance(c, (P.AllOf, P.AnyOf)):
+        d = {'all' if isinstance(c, P.AllOf) else 'any': [cond_to_data(x) for x in c.parts]}
+    else:
+        raise TypeError(f'cannot serialize {c!r}')
+    if c.negate:
+        d['negate'] = True
+    return d
 
 
-def matcher_from_data(d: dict) -> R.Matcher:
-    if not isinstance(d, dict) or len(d) != 1:
-        raise ValueError(f'matcher must be a one-key table, got {d!r}')
-    (key, val), = d.items()
-    if key in _LEAVES:
-        return _LEAVES[key][0](val)
-    if key == 'not':
-        return R.Not(matcher_from_data(val))
-    if key in ('all', 'any'):
-        return (R.All if key == 'all' else R.Any)(tuple(matcher_from_data(v) for v in val))
-    raise ValueError(f'unknown matcher {key!r}')
+_COND_KEYS = ('name', 'path', 'mime', 'size_at_least', 'size_below', 'tagged', 'kind', 'all', 'any')
+
+
+def cond_from_data(d: dict) -> P.Condition:
+    if not isinstance(d, dict):
+        raise ValueError(f'condition must be a table, got {d!r}')
+    keys = [k for k in _COND_KEYS if k in d]
+    if len(keys) != 1:
+        raise ValueError(f'condition needs exactly one of {", ".join(_COND_KEYS)}: {d!r}')
+    k, v, neg = keys[0], d[keys[0]], bool(d.get('negate', False))
+    if k in ('name', 'path'):
+        cls = P.NameMatch if k == 'name' else P.PathMatch
+        syntax = d.get('syntax', 'glob')
+        if syntax not in ('glob', 'regex'):
+            raise ValueError(f'unknown syntax {syntax!r}')
+        return cls(str(v), syntax, bool(d.get('anchored', True)), neg)
+    if k == 'mime':
+        return P.MimeMatch(str(v), neg)
+    if k in ('size_at_least', 'size_below'):
+        return P.SizeCompare('>=' if k == 'size_at_least' else '<', int(v), neg)
+    if k == 'tagged':
+        return P.Tagged(tuple(_str_list(v)), d.get('mode', 'any'), neg)
+    if k == 'kind':
+        return P.KindIs(str(v), neg)
+    parts = tuple(cond_from_data(x) for x in v)
+    return (P.AllOf if k == 'all' else P.AnyOf)(parts, neg)
+
+
+def _str_list(v) -> list[str]:
+    if isinstance(v, str):
+        return [v]
+    return [str(x) for x in v]
+
+
+def action_to_data(a: P.Action) -> dict:
+    d: dict = {a.op: list(a.tags) if a.op in (P.ADD, P.REMOVE) else True}
+    if a.target not in ('', '.'):
+        d['target'] = a.target
+    if a.scope != P.SELF:
+        d['scope'] = a.scope
+    return d
+
+
+def action_from_data(d: dict) -> P.Action:
+    ops = [k for k in (P.ADD, P.REMOVE, P.CLEAR, P.STOP) if k in d]
+    if len(ops) != 1:
+        raise ValueError(f'action needs exactly one of add, remove, clear, stop: {d!r}')
+    op = ops[0]
+    scope = d.get('scope', P.SELF)
+    if scope not in (P.SELF, P.CONTENTS, P.BOTH):
+        raise ValueError(f'unknown scope {scope!r}')
+    tags = tuple(_str_list(d[op])) if op in (P.ADD, P.REMOVE) else ()
+    return P.Action(op, tags, str(d.get('target', '.')), scope)
+
+
+# -- statements <-> plain data -------------------------------------------------
+
+def stmt_to_data(s: P.Statement) -> dict:
+    d: dict = {}
+    if isinstance(s, P.Group):
+        d['type'] = 'group'
+    if s.note:
+        d['note'] = s.note
+    if not s.enabled:
+        d['enabled'] = False
+    if isinstance(s, P.Rule):
+        if s.kinds != 'any':
+            d['kinds'] = s.kinds
+        if s.match != 'all':
+            d['match'] = s.match
+        d['when'] = [cond_to_data(c) for c in s.conditions]
+        d['do'] = [action_to_data(a) for a in s.actions]
+    if s.children:
+        d['children'] = [stmt_to_data(c) for c in s.children]
+    return d
+
+
+def stmt_from_data(d: dict) -> P.Statement:
+    children = [stmt_from_data(c) for c in d.get('children', [])]
+    enabled, note = bool(d.get('enabled', True)), str(d.get('note', ''))
+    kind = d.get('type', 'rule')
+    if kind == 'group':
+        return P.Group(children, enabled, note)
+    if kind != 'rule':
+        raise ValueError(f'unknown statement type {kind!r}')
+    kinds = d.get('kinds', 'any')
+    if kinds not in ('any', 'file', 'dir'):
+        raise ValueError(f'unknown kinds {kinds!r}')
+    return P.Rule([cond_from_data(c) for c in d.get('when', [])],
+                  [action_from_data(a) for a in d.get('do', [])],
+                  children, kinds, d.get('match', 'all'), enabled, note)
 
 
 def to_data(rs: Ruleset) -> dict:
-    out = {'format': FORMAT, 'version': VERSION}
+    out: dict = {'format': FORMAT, 'version': VERSION}
     if rs.name:
         out['name'] = rs.name
     if rs.roots:
         out['roots'] = [{'path': r} for r in rs.roots]
-    out['rules'] = []
-    for r in rs.rules:
-        d = {'set': r.set_name, 'action': 'remove' if r.remove else 'add'}
-        if not r.enabled:
-            d['enabled'] = False
-        d['match'] = matcher_to_data(r.matcher)
-        out['rules'].append(d)
+    out['rules'] = [stmt_to_data(s) for s in rs.rules]
     return out
 
 
 def from_data(d: dict) -> Ruleset:
-    if d.get('format') != FORMAT:
+    if not isinstance(d, dict) or d.get('format') != FORMAT:
         raise ValueError('not a Funnelcake ruleset')
-    if d.get('version', 1) > VERSION:
-        raise ValueError(f'ruleset version {d["version"]} is newer than this Funnelcake supports')
-    rules = [R.Rule(r['set'], matcher_from_data(r['match']), remove=r.get('action') == 'remove',
-                    enabled=r.get('enabled', True)) for r in d.get('rules', [])]
-    return Ruleset(rules, [r['path'] for r in d.get('roots', [])], d.get('name', ''))
+    version = d.get('version', 1)
+    if version > VERSION:
+        raise ValueError(f'ruleset version {version} is newer than this Funnelcake supports')
+    roots = [r['path'] for r in d.get('roots', [])]
+    if version == 1:
+        rules = [_from_v1(r) for r in d.get('rules', [])]
+    else:
+        rules = [stmt_from_data(r) for r in d.get('rules', [])]
+    return Ruleset(rules, roots, d.get('name', ''))
+
+
+# -- version 1 -----------------------------------------------------------------
+# v1 rules were ``{set, action = add|remove, match = MATCHER}``, evaluated as
+# a fold over named sets. Sets become tags; matchers become conditions.
+
+def _v1_cond(m: dict, neg: bool = False) -> P.Condition:
+    if not isinstance(m, dict) or len(m) != 1:
+        raise ValueError(f'v1 matcher must be a one-key table, got {m!r}')
+    (k, v), = m.items()
+    if k == 'name':
+        return P.NameMatch(v, 'glob', True, neg)
+    if k == 'glob':     # full-path glob from the root
+        return P.PathMatch(v, 'glob', True, neg)
+    if k == 'regex':    # searched anywhere in the path
+        return P.PathMatch(v, 'regex', False, neg)
+    if k == 'under':    # the folder and everything in it
+        prefix = v.rstrip('/')
+        return P.AnyOf((P.PathMatch(prefix), P.PathMatch(prefix + '/**')), neg)
+    if k == 'mime':
+        return P.MimeMatch(v, neg)
+    if k == 'size_at_least':
+        return P.SizeCompare('>=', int(v), neg)
+    if k == 'size_below':
+        return P.SizeCompare('<', int(v), neg)
+    if k == 'not':
+        return _v1_cond(v, not neg)
+    if k in ('all', 'any'):
+        return (P.AllOf if k == 'all' else P.AnyOf)(tuple(_v1_cond(x) for x in v), neg)
+    raise ValueError(f'unknown v1 matcher {k!r}')
+
+
+def _from_v1(r: dict) -> P.Rule:
+    c = _v1_cond(r['match'])
+    if isinstance(c, P.AllOf) and not c.negate:
+        conds, match = list(c.parts), 'all'
+    elif isinstance(c, P.AnyOf) and not c.negate:
+        conds, match = list(c.parts), 'any'
+    else:
+        conds, match = [c], 'all'
+    op = P.REMOVE if r.get('action') == 'remove' else P.ADD
+    return P.Rule(conds, [P.Action(op, (r['set'],))], [], 'any', match, r.get('enabled', True))
 
 
 # -- files ----------------------------------------------------------------
@@ -180,17 +322,29 @@ def _toml_value(v) -> str:
     raise TypeError(f'cannot write {type(v).__name__} to TOML')
 
 
+#: Keys whose lists of tables are written as ``[[key]]`` blocks; other lists
+#: of tables (conditions, actions) stay inline.
+_TABLE_ARRAYS = ('roots', 'rules', 'children')
+
+
 def toml_dumps(data: dict) -> str:
-    """Top-level scalars first, then arrays of tables as ``[[key]]`` blocks."""
-    lines, blocks = [], []
-    for k, v in data.items():
-        if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
-            blocks.append((k, v))
-        else:
-            lines.append(f'{_toml_key(k)} = {_toml_value(v)}')
-    for k, items in blocks:
-        for item in items:
-            lines.append('')
-            lines.append(f'[[{_toml_key(k)}]]')
-            lines.extend(f'{_toml_key(ik)} = {_toml_value(iv)}' for ik, iv in item.items())
+    """Scalars and inline values first, then ``[[...]]`` blocks, nested
+    through dotted keys (``[[rules.children]]``)."""
+    lines: list[str] = []
+
+    def table(d: dict, prefix: str):
+        blocks = []
+        for k, v in d.items():
+            if k in _TABLE_ARRAYS and isinstance(v, list) and all(isinstance(x, dict) for x in v):
+                blocks.append((k, v))
+            else:
+                lines.append(f'{_toml_key(k)} = {_toml_value(v)}')
+        for k, items in blocks:
+            name = f'{prefix}.{_toml_key(k)}' if prefix else _toml_key(k)
+            for item in items:
+                lines.append('')
+                lines.append(f'[[{name}]]')
+                table(item, name)
+
+    table(data, '')
     return '\n'.join(lines) + '\n'

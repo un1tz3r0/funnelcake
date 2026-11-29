@@ -7,10 +7,11 @@
   <summary>Sort an old filesystem into the files worth keeping</summary>
   <description>
     <p>
-      Funnelcake classifies every file on a backed-up filesystem into sets
-      such as documents, media, projects, settings or junk, using live-editable
-      rules over pathnames, detected file formats and extracted metadata.
-      The resulting file lists can be exported to copy only what matters.
+      Funnelcake tags every file on a backed-up filesystem (documents,
+      media, repositories, settings, junk) with rules you build from
+      ordinary widgets instead of a rule language, over names, paths, file
+      types and sizes. Results update live as you edit, and the resulting
+      file lists can be exported to copy only what matters.
     </p>
   </description>
   <launchable type="desktop-id">@APP_ID@.desktop</launchable>

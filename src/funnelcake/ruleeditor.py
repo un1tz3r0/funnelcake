@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Side panel that edits the selected statement with ordinary widgets.
+
+Conditions and actions are frozen values, so every edit builds a new one
+and puts it in place of the old in the statement's list. Then ``changed``
+is emitted, and the window re-describes the row and re-evaluates.
+"""
+
+from __future__ import annotations
+
+import re
+
+from gi.repository import Adw, GLib, GObject, Gtk
+
+from .core import program as P
+
+FIELDS = (('name', 'Name'), ('path', 'Path'), ('mime', 'Type'), ('tagged', 'Tags'), ('size', 'Size'))
+UNITS = (('B', 1), ('KB', 1 << 10), ('MB', 1 << 20), ('GB', 1 << 30), ('TB', 1 << 40))
+OPS = ((P.ADD, 'Add Tags'), (P.REMOVE, 'Remove Tags'), (P.CLEAR, 'Clear All Tags'), (P.STOP, 'Stop'))
+SCOPES = ((P.SELF, 'Itself'), (P.CONTENTS, 'Everything inside'), (P.BOTH, 'Itself and everything inside'))
+TARGETS = (('.', 'The matched item'), ('..', 'Its folder'), ('', 'Another path…'))
+KINDS = (('any', 'Files and folders'), ('file', 'Files only'), ('dir', 'Folders only'))
+
+
+def parse_tags(text: str) -> tuple[str, ...]:
+    out: dict[str, None] = {}
+    for t in re.split(r'[\s,]+', text):
+        t = t.strip().lstrip('#')
+        if t:
+            out[t] = None
+    return tuple(out)
+
+
+def _dropdown(items, selected_key, on_change, tooltip=None) -> Gtk.DropDown:
+    keys = [k for k, _ in items]
+    dd = Gtk.DropDown(model=Gtk.StringList.new([label for _, label in items]),
+                      valign=Gtk.Align.CENTER, tooltip_text=tooltip)
+    dd.set_selected(keys.index(selected_key) if selected_key in keys else 0)
+    dd.connect('notify::selected', lambda d, _p: on_change(keys[d.get_selected()]))
+    return dd
+
+
+def _remove_button(tooltip, cb) -> Gtk.Button:
+    b = Gtk.Button(icon_name='user-trash-symbolic', tooltip_text=tooltip, valign=Gtk.Align.CENTER,
+                   css_classes=['flat', 'circular'])
+    b.connect('clicked', lambda *_: cb())
+    return b
+
+
+def _entry(text, placeholder, on_change, mono=False) -> Gtk.Entry:
+    e = Gtk.Entry(text=text, placeholder_text=placeholder, hexpand=True)
+    if mono:
+        e.add_css_class('monospace')
+    e.connect('changed', lambda w: on_change(w.get_text()))
+    return e
+
+
+def default_condition(field: str) -> P.Condition:
+    return {
+        'name': lambda: P.NameMatch('*'),
+        'path': lambda: P.PathMatch('**'),
+        'mime': lambda: P.MimeMatch('image/*'),
+        'tagged': lambda: P.Tagged(()),
+        'size': lambda: P.SizeCompare('>=', 1 << 20),
+    }[field]()
+
+
+def field_of(c: P.Condition) -> str | None:
+    return {P.NameMatch: 'name', P.PathMatch: 'path', P.MimeMatch: 'mime',
+            P.Tagged: 'tagged', P.SizeCompare: 'size'}.get(type(c))
+
+
+class _Card(Gtk.Box):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                         margin_top=8, margin_bottom=8, margin_start=10, margin_end=6)
+
+
+class ConditionEditor(_Card):
+    """One condition. *put(new)* replaces it; *replace(new)* also asks the
+    panel to rebuild this card (the field changed); *delete()* removes it."""
+
+    def __init__(self, cond: P.Condition, put, replace, delete):
+        super().__init__()
+        self.cond, self.put = cond, put
+        # Edits accumulate here and are applied once they form a valid
+        # condition, so e.g. switching to regex before fixing the pattern
+        # isn't lost.
+        self.pending = {k: getattr(cond, k) for k in getattr(cond, '__dataclass_fields__', {})}
+        field = field_of(cond)
+        top = Gtk.Box(spacing=6)
+        self.append(top)
+        if field is None:  # composite or other conditions from older rulesets
+            from .core import describe as D
+            from .tokens import markup
+            lab = Gtk.Label(use_markup=True, xalign=0, wrap=True, hexpand=True)
+            lab.set_markup(markup(D.condition(cond)))
+            top.append(lab)
+            top.append(_remove_button('Remove Condition', delete))
+            return
+        top.append(_dropdown(FIELDS, field, lambda f: f != field and replace(default_condition(f)),
+                             'What to test'))
+        verb = self._verb(field)
+        if verb:
+            top.append(verb)
+        top.append(Gtk.Box(hexpand=True))
+        neg = Gtk.ToggleButton(label='Not', active=cond.negate, valign=Gtk.Align.CENTER,
+                               tooltip_text='Match items that do not meet this condition')
+        neg.connect('toggled', lambda b: self._set(negate=b.get_active()))
+        top.append(neg)
+        top.append(_remove_button('Remove Condition', delete))
+
+        body = Gtk.Box(spacing=6)
+        self.append(body)
+        if field in ('name', 'path'):
+            hint = ('Glob, e.g. *.{jpg,png}' if field == 'name' else
+                    'Glob relative to the scope, e.g. home/*/Documents/**')
+            self.entry = _entry(cond.pattern, hint, lambda t: self._set(pattern=t), mono=True)
+            body.append(self.entry)
+            body.append(_dropdown((('glob', 'Glob'), ('regex', 'Regex')), cond.syntax,
+                                  lambda s: self._set(syntax=s), 'Pattern syntax'))
+        elif field == 'mime':
+            body.append(_entry(cond.pattern, 'Mime type glob, e.g. {audio,video}/*',
+                               lambda t: self._set(pattern=t), mono=True))
+        elif field == 'tagged':
+            body.append(_entry(' '.join(cond.tags), 'Tags, separated by spaces or commas',
+                               lambda t: self._set(tags=parse_tags(t))))
+        elif field == 'size':
+            unit, mult = next(((u, m) for u, m in reversed(UNITS) if cond.bytes % m == 0 and cond.bytes >= m),
+                              UNITS[0])
+            self.size = Gtk.SpinButton.new_with_range(0, 1 << 40, 1)
+            self.size.set_digits(0)
+            self.size.set_value(cond.bytes / mult)
+            self.size.set_hexpand(True)
+            self.unit = mult
+            self.size.connect('value-changed', lambda *_: self._set_size())
+            body.append(self.size)
+            body.append(_dropdown(tuple((u, u) for u, _ in UNITS), unit,
+                                  lambda u: self._set_unit(dict(UNITS)[u])))
+        self.error = Gtk.Label(xalign=0, wrap=True, visible=False, css_classes=['error', 'caption'])
+        self.append(self.error)
+
+    def _verb(self, field):
+        c = self.cond
+        if field == 'name':
+            return _dropdown(((True, 'is'), (False, 'contains')), c.anchored,
+                             lambda a: self._set(anchored=a), 'Whole name, or anywhere in it')
+        if field == 'path':
+            return _dropdown(((True, 'anchored'), (False, 'anywhere')), c.anchored,
+                             lambda a: self._set(anchored=a),
+                             'Anchored at the start of the scope (the scanned root, or the folder a '
+                             'parent rule matched), or matching at any depth')
+        if field == 'tagged':
+            return _dropdown((('any', 'any of'), ('all', 'all of')), c.mode,
+                             lambda m: self._set(mode=m))
+        if field == 'size':
+            return _dropdown((('>=', 'at least'), ('<', 'less than')), c.op, lambda o: self._set(op=o))
+        return None
+
+    def _set_unit(self, mult):
+        self.unit = mult
+        self._set_size()
+
+    def _set_size(self):
+        self._set(bytes=int(self.size.get_value() * self.unit))
+
+    def _set(self, **changes):
+        c = self.cond
+        self.pending.update(changes)
+        fields = dict(self.pending)
+        if 'pattern' in fields and 'syntax' in fields:
+            err = P.check_pattern(fields['syntax'], fields['pattern'])
+        elif 'pattern' in fields:
+            err = P.check_pattern('glob', fields['pattern'])
+        else:
+            err = None
+        if hasattr(self, 'error'):
+            self.error.set_visible(bool(err))
+            self.error.set_text(err or '')
+        if err:
+            return
+        self.cond = type(c)(**fields)
+        self.put(self.cond)
+
+
+class ActionEditor(_Card):
+    def __init__(self, action: P.Action, put, delete):
+        super().__init__()
+        self.action, self.put = action, put
+        top = Gtk.Box(spacing=6)
+        self.append(top)
+        top.append(_dropdown(OPS, action.op, lambda o: self._set(op=o), 'What to do'))
+        top.append(Gtk.Box(hexpand=True))
+        top.append(_remove_button('Remove Action', delete))
+        self.tags = _entry(' '.join(action.tags), 'Tags, separated by spaces or commas',
+                           lambda t: self._set(tags=parse_tags(t)))
+        self.append(self.tags)
+
+        grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        self.append(grid)
+        grid.attach(Gtk.Label(label='Apply to', xalign=0, css_classes=['dim-label']), 0, 0, 1, 1)
+        preset = action.target if action.target in ('.', '..') else ''
+        self.target_dd = _dropdown(TARGETS, preset, self._set_target_preset)
+        self.target_dd.set_hexpand(True)
+        grid.attach(self.target_dd, 1, 0, 1, 1)
+        self.target_entry = _entry(action.target if preset == '' else '', 'Relative path, e.g. ../build',
+                                   lambda t: self._set(target=t.strip() or '.'), mono=True)
+        self.target_entry.set_visible(preset == '')
+        grid.attach(self.target_entry, 1, 1, 1, 1)
+        grid.attach(Gtk.Label(label='Scope', xalign=0, css_classes=['dim-label']), 0, 2, 1, 1)
+        scope = _dropdown(SCOPES, action.scope, lambda s: self._set(scope=s))
+        scope.set_hexpand(True)
+        grid.attach(scope, 1, 2, 1, 1)
+        self._sync()
+
+    def _set_target_preset(self, key):
+        self.target_entry.set_visible(key == '')
+        if key:
+            self._set(target=key)
+        else:
+            self.target_entry.grab_focus()
+            self._set(target=self.target_entry.get_text().strip() or '.')
+
+    def _sync(self):
+        self.tags.set_visible(self.action.op in (P.ADD, P.REMOVE))
+
+    def _set(self, **changes):
+        a = self.action
+        fields = {'op': a.op, 'tags': a.tags, 'target': a.target, 'scope': a.scope}
+        fields.update(changes)
+        if fields['op'] in (P.CLEAR, P.STOP):
+            fields['tags'] = ()
+        elif not fields['tags']:
+            fields['tags'] = parse_tags(self.tags.get_text())
+        self.action = P.Action(**fields)
+        self._sync()
+        self.put(self.action)
+
+
+class RuleEditor(Gtk.Box):
+    __gtype_name__ = 'FunnelcakeRuleEditor'
+    __gsignals__ = {
+        'changed': (GObject.SignalFlags.RUN_FIRST, None, ()),
+        'close': (GObject.SignalFlags.RUN_FIRST, None, ()),
+    }
+
+    def __init__(self):
+        super().__init__()
+        # Built from the window template, so constructor properties are
+        # ignored: set them explicitly.
+        self.set_orientation(Gtk.Orientation.VERTICAL)
+        self.add_css_class('rule-editor')
+        self.stmt: P.Statement | None = None
+        header = Gtk.Box(spacing=6, margin_start=12, margin_end=6, margin_top=6, margin_bottom=6)
+        self.title = Gtk.Label(xalign=0, hexpand=True, css_classes=['heading'])
+        header.append(self.title)
+        close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Done (Esc)',
+                           css_classes=['flat', 'circular'])
+        close.connect('clicked', lambda *_: self.emit('close'))
+        header.append(close)
+        self.append(header)
+        self.append(Gtk.Separator())
+        self.scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.append(self.scroller)
+
+    def set_statement(self, stmt: P.Statement | None):
+        self.stmt = stmt
+        if stmt is None:
+            self.scroller.set_child(None)
+            return
+        vadj = self.scroller.get_vadjustment().get_value()
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                       margin_start=12, margin_end=12, margin_top=12, margin_bottom=18)
+        self.title.set_text('Group' if isinstance(stmt, P.Group) else 'Rule')
+
+        about = Adw.PreferencesGroup()
+        note = Adw.EntryRow(title='Note', text=stmt.note)
+        note.connect('changed', lambda r: self._note(r.get_text()))
+        about.add(note)
+        page.append(about)
+
+        if isinstance(stmt, P.Rule):
+            page.append(self._match_group(stmt))
+            page.append(self._actions_group(stmt))
+            sub = Adw.PreferencesGroup(
+                title='Subrules',
+                description='Subrules run right after this rule, only inside what it matched. '
+                            'Anchored paths in them start at each matched folder.')
+            sub.add(self._action_row('Add Subrule', 'win.stmt-add-child', stmt.uid))
+            page.append(sub)
+        else:
+            grp = Adw.PreferencesGroup(description='A group runs its rules in order. Disable it to turn '
+                                                   'them all off at once.')
+            grp.add(self._action_row('Add Rule Inside', 'win.stmt-add-child', stmt.uid))
+            page.append(grp)
+        self.scroller.set_child(page)
+        GLib.idle_add(lambda: self.scroller.get_vadjustment().set_value(vadj) and False)
+
+    def _action_row(self, label, action, uid):
+        b = Gtk.Button(label=label, halign=Gtk.Align.START, action_name=action,
+                       action_target=GLib.Variant('s', uid))
+        b.add_css_class('pill')
+        return b
+
+    def _note(self, text):
+        self.stmt.note = text
+        self.emit('changed')
+
+    def _match_group(self, r: P.Rule):
+        g = Adw.PreferencesGroup(title='Match', description='Which items in the scope this rule picks.')
+        kinds = Adw.ComboRow(title='Applies to', model=Gtk.StringList.new([lab for _, lab in KINDS]))
+        kinds.set_selected([k for k, _ in KINDS].index(r.kinds))
+        kinds.connect('notify::selected', lambda row, _p: self._set_attr('kinds', KINDS[row.get_selected()][0]))
+        g.add(kinds)
+        if len(r.conditions) > 1:
+            comb = Adw.ComboRow(title='Combine conditions',
+                                model=Gtk.StringList.new(['All must match', 'Any may match']))
+            comb.set_selected(1 if r.match == 'any' else 0)
+            comb.connect('notify::selected',
+                         lambda row, _p: self._set_attr('match', 'any' if row.get_selected() else 'all'))
+            g.add(comb)
+        for i, c in enumerate(r.conditions):
+            g.add(ConditionEditor(c, lambda new, i=i: self._put_cond(i, new),
+                                  lambda new, i=i: self._put_cond(i, new, rebuild=True),
+                                  lambda i=i: self._del_cond(i)))
+        if not r.conditions:
+            g.add(Gtk.Label(label='No conditions: matches everything in scope.', xalign=0,
+                            margin_top=8, margin_bottom=8, margin_start=12, css_classes=['dim-label']))
+        g.set_header_suffix(self._add_menu('Add Condition', [(lab, f) for f, lab in FIELDS], self._add_cond))
+        return g
+
+    def _actions_group(self, r: P.Rule):
+        g = Adw.PreferencesGroup(title='Actions',
+                                 description='What to do to each match, or to a path relative to it.')
+        for i, a in enumerate(r.actions):
+            g.add(ActionEditor(a, lambda new, i=i: self._put_action(i, new), lambda i=i: self._del_action(i)))
+        if not r.actions:
+            g.add(Gtk.Label(label='No actions yet.', xalign=0, margin_top=8, margin_bottom=8,
+                            margin_start=12, css_classes=['dim-label']))
+        g.set_header_suffix(self._add_menu('Add Action', [(lab, op) for op, lab in OPS], self._add_action))
+        return g
+
+    def _add_menu(self, tooltip, items, cb):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        pop = Gtk.Popover(child=box)
+        for label, key in items:
+            b = Gtk.Button(label=label, css_classes=['flat'])
+            b.get_child().set_xalign(0)
+            b.connect('clicked', lambda _b, k=key: (pop.popdown(), cb(k)))
+            box.append(b)
+        return Gtk.MenuButton(icon_name='list-add-symbolic', tooltip_text=tooltip, popover=pop,
+                              css_classes=['flat'], valign=Gtk.Align.CENTER)
+
+    # -- edits -----------------------------------------------------------
+
+    def _set_attr(self, name, value):
+        setattr(self.stmt, name, value)
+        self.emit('changed')
+
+    def _put_cond(self, i, new, rebuild=False):
+        self.stmt.conditions[i] = new
+        self.emit('changed')
+        if rebuild:
+            GLib.idle_add(lambda: self.set_statement(self.stmt) and False)
+
+    def _del_cond(self, i):
+        del self.stmt.conditions[i]
+        self.emit('changed')
+        self.set_statement(self.stmt)
+
+    def _add_cond(self, field):
+        self.stmt.conditions.append(default_condition(field))
+        self.emit('changed')
+        self.set_statement(self.stmt)
+
+    def _put_action(self, i, new):
+        self.stmt.actions[i] = new
+        self.emit('changed')
+
+    def _del_action(self, i):
+        del self.stmt.actions[i]
+        self.emit('changed')
+        self.set_statement(self.stmt)
+
+    def _add_action(self, op):
+        self.stmt.actions.append(P.Action(op, ()))
+        self.emit('changed')
+        self.set_statement(self.stmt)

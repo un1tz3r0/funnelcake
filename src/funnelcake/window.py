@@ -1,70 +1,35 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Main window: a rules editor with live results, diffed against the saved ruleset."""
+"""Main window: the rule list and its editor, with live results.
+
+The program (a list of statements) is edited in place on the main thread.
+Each evaluation runs on a deep copy in a worker thread, against the saved
+program or the previous edit as a baseline, so the results can show what
+each edit changed.
+"""
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 from pathlib import Path
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
-from .core import fileset, ruleset as RS, ruletext
-from .core.rules import Rule
+from .core import describe as D, examples, fileset, program as P, ruleset as RS
 from .core.session import Session, store_path_for
 from .monitor import MonitorWindow
+from .ruleeditor import RuleEditor  # noqa: F401 - registers the template type
+from .rulelist import RuleList  # noqa: F401 - registers the template type
+from .tokens import markup, tag_chip
 
 DEBOUNCE_MS = 200
+UNDO_COALESCE_MS = 600
 FACT_POLL_MS = 1000  # re-evaluate at most this often while workers deliver facts
-UNCLASSIFIED = '(unclassified)'
+UNTAGGED = ''        # tag-bar key for the untagged view
 BASELINE_SAVED, BASELINE_LAST_EDIT = 0, 1
-
-DEFAULT_RULES = """\
-# Live rules: edit and watch the results update.
-# (+|-)SET MATCHER ARG   matchers: glob name regex under mime size>= size<
-# Later lines override earlier ones. Join conditions with &.
-
-+junk      regex  '/(\\.cache|node_modules|__pycache__|\\.Trash[^/]*)(/|$)'
-+junk      name   '*.tmp'
-+documents name   '*.pdf'
-+documents name   '*.odt'
-+documents name   '*.docx'
-+media     mime   'image/*'
-+media     mime   'video/*'
-+settings  glob   '**/.config/**'
--settings  glob   '**/.config/**/Cache/**'
-"""
-
-
-def _label_factory(css=None) -> Gtk.SignalListItemFactory:
-    f = Gtk.SignalListItemFactory()
-
-    def setup(_f, item):
-        label = Gtk.Label(xalign=0, ellipsize=3, margin_start=12, margin_end=12,
-                          margin_top=3, margin_bottom=3)
-        if css:
-            label.add_css_class(css)
-        item.set_child(label)
-
-    f.connect('setup', setup)
-    f.connect('bind', lambda _f, item: item.get_child().set_text(item.get_item().get_string()))
-    return f
-
-
-def _main(func, *args):
-    """Run *func* on the main loop from a worker thread. Uses PRIORITY_DEFAULT,
-    not idle_add's default IDLE priority: idle sources starve while GTK keeps
-    redrawing (e.g. a spinner animating), and results would never arrive."""
-    GLib.idle_add(func, *args, priority=GLib.PRIORITY_DEFAULT)
-
-
-def _string_model(items) -> Gtk.NoSelection:
-    return Gtk.NoSelection(model=Gtk.StringList.new(list(items)))
-
-
-def _rule_key(rules: list[Rule]):
-    return RS.to_data(RS.Ruleset(rules))['rules']
-
+SHOW_ALL, SHOW_ADDED, SHOW_REMOVED = 0, 1, 2
+VIEW_AFFECTED, VIEW_MATCHED = 0, 1
 
 RULESET_FILTERS = (
     ('Rulesets and filesets', ('*.ruleset.toml', '*.ruleset.json', '*.ruleset.yaml',
@@ -72,6 +37,13 @@ RULESET_FILTERS = (
     ('Rulesets', ('*.ruleset.toml', '*.ruleset.json', '*.ruleset.yaml', '*.ruleset.yml')),
     ('Fileset snapshots', ('*.fileset.xz.json',)),
 )
+
+
+def _main(func, *args):
+    """Run *func* on the main loop from a worker thread. Uses PRIORITY_DEFAULT,
+    not idle_add's default IDLE priority: idle sources starve while GTK keeps
+    redrawing (e.g. a spinner animating), and results would never arrive."""
+    GLib.idle_add(func, *args, priority=GLib.PRIORITY_DEFAULT)
 
 
 def _filters(spec):
@@ -84,24 +56,52 @@ def _filters(spec):
     return store
 
 
+def _key(program: list[P.Statement]):
+    """Comparable form of a program, ignoring statement uids."""
+    return RS.to_data(RS.Ruleset(program))['rules']
+
+
+def _fresh_uids(s: P.Statement) -> P.Statement:
+    s.uid = P._new_uid()
+    for c in s.children:
+        _fresh_uids(c)
+    return s
+
+
+def _path_tags(tags: dict[str, frozenset[str]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for t in sorted(tags):
+        for p in tags[t]:
+            out.setdefault(p, []).append(t)
+    return out
+
+
+class _Shown:
+    """What the file list currently holds, so unchanged views aren't rebuilt."""
+
+    def __init__(self, key, paths, added=frozenset(), removed=frozenset()):
+        self.key, self.paths, self.added, self.removed = key, paths, added, removed
+
+
 @Gtk.Template(resource_path='/io/github/un1tz3r0/Funnelcake/ui/window.ui')
 class FunnelcakeWindow(Adw.ApplicationWindow):
     __gtype_name__ = 'FunnelcakeWindow'
 
     toast_overlay = Gtk.Template.Child()
     window_title = Gtk.Template.Child()
-    rules_view = Gtk.Template.Child()
-    errors_label = Gtk.Template.Child()
+    rule_list = Gtk.Template.Child()
+    rule_editor = Gtk.Template.Child()
     content_stack = Gtk.Template.Child()
     busy_page = Gtk.Template.Child()
-    set_dropdown = Gtk.Template.Child()
+    rule_header = Gtk.Template.Child()
+    rule_header_label = Gtk.Template.Child()
+    rule_view_dropdown = Gtk.Template.Child()
+    tag_bar = Gtk.Template.Child()
+    tag_box = Gtk.Template.Child()
+    filter_bar = Gtk.Template.Child()
+    show_dropdown = Gtk.Template.Child()
     baseline_dropdown = Gtk.Template.Child()
-    added_page = Gtk.Template.Child()
-    removed_page = Gtk.Template.Child()
-    members_list = Gtk.Template.Child()
-    added_list = Gtk.Template.Child()
-    removed_list = Gtk.Template.Child()
-    effects_list = Gtk.Template.Child()
+    files_list = Gtk.Template.Child()
     status_label = Gtk.Template.Child()
     workers_spinner = Gtk.Template.Child()
     workers_label = Gtk.Template.Child()
@@ -115,49 +115,91 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
 
         self.session: Session | None = None
         self.ruleset_path: Path | None = None
-        self.saved_rules: list[Rule] = []
+        self.program: list[P.Statement] = examples.default_program()
+        self.saved_key = _key([])
         self.saved_roots: list[str] = []
-        self.rules: list[Rule] = []
-        self.previous_rules: list[Rule] = []
+        self.previous_program: list[P.Statement] = copy.deepcopy(self.program)
+        self._last_key, self._last_program = _key(self.program), copy.deepcopy(self.program)
         self.result = None
-        self._shown = None  # (set, members, added, removed) currently in the lists
+        self.path_tags: dict[str, list[str]] = {}
+        self.selected_tag: str | None = None
+        self._shown: _Shown | None = None
+        self._tag_buttons: dict[str, Gtk.ToggleButton] = {}
         self._debounce_id = 0
         self._eval_running = False
         self._eval_dirty = False
         self._monitor: MonitorWindow | None = None
         self._closing = False
+        self._undo: list[list[P.Statement]] = []
+        self._redo: list[list[P.Statement]] = []
+        self._undo_ref = copy.deepcopy(self.program)
+        self._undo_id = 0
 
-        self.members_list.set_factory(_label_factory())
-        self.added_list.set_factory(_label_factory('success'))
-        self.removed_list.set_factory(_label_factory('error'))
-        self.effects_list.set_factory(_label_factory())
-
+        self.files_list.set_factory(self._file_factory())
         self.baseline_dropdown.set_model(Gtk.StringList.new(['Since saved', 'Since last edit']))
         self.baseline_dropdown.connect('notify::selected', lambda *_: self._evaluate())
-        self.set_dropdown.connect('notify::selected', lambda *_: self._refresh_views())
+        self.show_dropdown.set_model(Gtk.StringList.new(['All', 'Added', 'Removed']))
+        self.show_dropdown.connect('notify::selected', lambda *_: self._refresh_views())
+        self.rule_view_dropdown.set_model(Gtk.StringList.new(['Affected', 'Matched']))
+        self.rule_view_dropdown.connect('notify::selected', lambda *_: self._refresh_views())
 
-        buf = self.rules_view.get_buffer()
-        buf.set_text(DEFAULT_RULES)
-        buf.connect('changed', self._on_rules_changed)
-        self._parse()
-        self._update_title()
+        self.rule_list.connect('selected', self._on_selected)
+        self.rule_list.connect('changed', lambda _l: self._changed(structure=True))
+        self.rule_list.connect('move-requested', self._on_move_requested)
+        self.rule_list.connect('add-requested', lambda _l, uid, where: self._add(P.Rule(), uid, where))
+        self.rule_editor.connect('changed', self._on_editor_changed)
+        self.rule_editor.connect('close', lambda *_: self.rule_list.select_uid(None))
+        self.rule_list.set_program(self.program)
 
         for name, cb in (('scan-root', self._on_scan_root), ('open-ruleset', self._on_open),
                          ('save', self._on_save), ('save-as', self._on_save_as),
-                         ('export-set', self._on_export_set),
+                         ('export-set', self._on_export_listed),
                          ('export-fileset', self._on_export_fileset),
-                         ('show-monitor', self._on_show_monitor)):
+                         ('show-monitor', self._on_show_monitor),
+                         ('add-rule', lambda *_: self._add(P.Rule(), self.rule_list.selected_uid())),
+                         ('add-group', lambda *_: self._add(P.Group(), self.rule_list.selected_uid())),
+                         ('undo', self._on_undo), ('redo', self._on_redo),
+                         ('deselect', lambda *_: self.rule_list.select_uid(None)),
+                         ('delete-selected', self._on_delete_selected)):
             a = Gio.SimpleAction.new(name, None)
             a.connect('activate', cb)
             self.add_action(a)
+        for name, cb in (('stmt-add-below', lambda uid: self._add(P.Rule(), uid)),
+                         ('stmt-add-group-below', lambda uid: self._add(P.Group(), uid)),
+                         ('stmt-add-child', lambda uid: self._add(P.Rule(), uid, 'end')),
+                         ('stmt-wrap', self._wrap), ('stmt-duplicate', self._duplicate),
+                         ('stmt-up', lambda uid: self._nudge(uid, -1)),
+                         ('stmt-down', lambda uid: self._nudge(uid, 1)),
+                         ('stmt-delete', self._delete)):
+            a = Gio.SimpleAction.new(name, GLib.VariantType.new('s'))
+            a.connect('activate', lambda _a, v, cb=cb: cb(v.get_string()))
+            self.add_action(a)
+        self._sync_undo_actions()
 
+        keys = Gtk.ShortcutController(scope=Gtk.ShortcutScope.MANAGED)
+        for trigger, action in (('Escape', 'win.deselect'), ('<primary>z', 'win.undo'),
+                                ('<primary><shift>z', 'win.redo'), ('<primary>n', 'win.add-rule')):
+            keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(trigger),
+                                               Gtk.NamedAction.new(action)))
+        self.add_controller(keys)
+        list_keys = Gtk.ShortcutController()
+        list_keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string('Delete'),
+                                                Gtk.NamedAction.new('win.delete-selected')))
+        self.rule_list.add_controller(list_keys)
+
+        self._update_title()
+        self._refresh_tag_bar()
         GLib.timeout_add(FACT_POLL_MS, self._poll_facts)
         self.connect('close-request', self._on_close_request)
 
     # -- helpers ---------------------------------------------------------------
 
-    def toast(self, message):
-        self.toast_overlay.add_toast(Adw.Toast(title=GLib.markup_escape_text(message), timeout=4))
+    def toast(self, message, undo=False):
+        t = Adw.Toast(title=GLib.markup_escape_text(message), timeout=4)
+        if undo:
+            t.set_button_label('Undo')
+            t.set_action_name('win.undo')
+        self.toast_overlay.add_toast(t)
 
     def _error(self, heading, message):
         d = Adw.AlertDialog(heading=heading, body=message)
@@ -166,12 +208,133 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
 
     @property
     def modified(self) -> bool:
-        return _rule_key(self.rules) != _rule_key(self.saved_rules)
+        return _key(self.program) != self.saved_key
 
     def _update_title(self):
         name = self.ruleset_path.name if self.ruleset_path else 'Untitled Ruleset'
         self.window_title.set_title(('• ' if self.modified else '') + name)
         self.window_title.set_subtitle(self.session.root if self.session else 'No folder scanned')
+
+    # -- program edits ---------------------------------------------------------
+
+    def _changed(self, structure=False, uid=None):
+        """The program changed: redraw the list, then re-evaluate shortly."""
+        if structure:
+            self.rule_list.set_program(self.program, self.rule_list.selected_uid())
+        elif uid:
+            self.rule_list.refresh_row(uid)
+        self._update_title()
+        self._schedule_checkpoint()
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+        self._debounce_id = GLib.timeout_add(DEBOUNCE_MS, self._debounced)
+
+    def _on_editor_changed(self, editor):
+        if editor.stmt is not None:
+            self._changed(uid=editor.stmt.uid)
+
+    def _select(self, uid):
+        GLib.idle_add(lambda: self.rule_list.select_uid(uid) and False)
+
+    def _add(self, stmt, target, where='after'):
+        P.insert(self.program, stmt, target, where)
+        self._changed(structure=True)
+        self._select(stmt.uid)
+
+    def _wrap(self, uid):
+        hit = P.find(self.program, uid)
+        if hit:
+            lst, i = hit
+            lst[i] = P.Group([lst[i]])
+            self._changed(structure=True)
+            self._select(lst[i].uid)
+
+    def _duplicate(self, uid):
+        s = P.get(self.program, uid)
+        if s:
+            self._add(_fresh_uids(copy.deepcopy(s)), uid)
+
+    def _nudge(self, uid, delta):
+        hit = P.find(self.program, uid)
+        if hit:
+            lst, i = hit
+            j = i + delta
+            if 0 <= j < len(lst):
+                lst[i], lst[j] = lst[j], lst[i]
+                self._changed(structure=True)
+
+    def _delete(self, uid):
+        s = P.remove(self.program, uid)
+        if s is not None:
+            if self.rule_editor.stmt is not None and P.get([s], self.rule_editor.stmt.uid):
+                self.rule_list.select_uid(None)
+            self._changed(structure=True)
+            self.toast(f'Deleted {"group" if isinstance(s, P.Group) else "rule"}', undo=True)
+
+    def _on_delete_selected(self, *_):
+        uid = self.rule_list.selected_uid()
+        if uid:
+            self._delete(uid)
+
+    def _on_move_requested(self, _list, uid, target, where):
+        if P.move(self.program, uid, target, where):
+            self._changed(structure=True)
+            self._select(uid)
+
+    def _on_selected(self, _list, uid):
+        stmt = P.get(self.program, uid) if uid else None
+        self.rule_editor.set_visible(stmt is not None)
+        self.rule_editor.set_statement(stmt)
+        self._shown = None
+        self._refresh_views()
+
+    # -- undo ------------------------------------------------------------------
+
+    def _schedule_checkpoint(self):
+        if self._undo_id:
+            GLib.source_remove(self._undo_id)
+        self._undo_id = GLib.timeout_add(UNDO_COALESCE_MS, self._checkpoint)
+
+    def _checkpoint(self):
+        """Record the state before the latest burst of edits, so typing a
+        pattern undoes as one step."""
+        self._undo_id = 0
+        if _key(self.program) != _key(self._undo_ref):
+            self._undo.append(self._undo_ref)
+            del self._undo[:-200]
+            self._redo.clear()
+            self._undo_ref = copy.deepcopy(self.program)
+        self._sync_undo_actions()
+        return GLib.SOURCE_REMOVE
+
+    def _sync_undo_actions(self):
+        self.lookup_action('undo').set_enabled(bool(self._undo) or bool(self._undo_id))
+        self.lookup_action('redo').set_enabled(bool(self._redo))
+
+    def _restore(self, program):
+        selected = self.rule_list.selected_uid()
+        self.program = program
+        self._undo_ref = copy.deepcopy(program)
+        self.rule_list.set_program(self.program)
+        self.rule_list.select_uid(selected if selected and P.get(program, selected) else None)
+        if self.rule_editor.stmt is not None:
+            self.rule_editor.set_statement(P.get(program, self.rule_editor.stmt.uid))
+        self._update_title()
+        self._sync_undo_actions()
+        self._evaluate()
+
+    def _on_undo(self, *_):
+        if self._undo_id:
+            GLib.source_remove(self._undo_id)
+            self._checkpoint()
+        if self._undo:
+            self._redo.append(copy.deepcopy(self.program))
+            self._restore(self._undo.pop())
+
+    def _on_redo(self, *_):
+        if self._redo:
+            self._undo.append(copy.deepcopy(self.program))
+            self._restore(self._redo.pop())
 
     # -- scanning --------------------------------------------------------------
 
@@ -223,27 +386,14 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
 
     # -- live evaluation -------------------------------------------------------
 
-    def _on_rules_changed(self, _buf):
-        if self._debounce_id:
-            GLib.source_remove(self._debounce_id)
-        self._debounce_id = GLib.timeout_add(DEBOUNCE_MS, self._debounced)
-
     def _debounced(self):
         self._debounce_id = 0
-        old = self.rules
-        self._parse()
-        if _rule_key(old) != _rule_key(self.rules):
-            self.previous_rules = old
-        self._update_title()
+        key = _key(self.program)
+        if key != self._last_key:  # "since last edit" compares with the state before this edit
+            self.previous_program = self._last_program
+            self._last_key, self._last_program = key, copy.deepcopy(self.program)
         self._evaluate()
         return GLib.SOURCE_REMOVE
-
-    def _parse(self):
-        buf = self.rules_view.get_buffer()
-        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
-        self.rules, errors = ruletext.parse(text)
-        self.errors_label.set_visible(bool(errors))
-        self.errors_label.set_text('\n'.join(f'line {e.line}: {e.message}' for e in errors))
 
     def _evaluate(self):
         if self.session is None:
@@ -252,13 +402,16 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
             self._eval_dirty = True
             return
         self._eval_running, self._eval_dirty = True, False
-        session, rules = self.session, self.rules
-        baseline = (self.saved_rules if self.baseline_dropdown.get_selected() == BASELINE_SAVED
-                    else self.previous_rules)
+        session = self.session
+        program = copy.deepcopy(self.program)
+        baseline = (RS.from_data({'format': RS.FORMAT, 'version': RS.VERSION, 'rules': self.saved_key}).rules
+                    if self.baseline_dropdown.get_selected() == BASELINE_SAVED
+                    else copy.deepcopy(self.previous_program))
 
         def work():
             try:
-                res = session.evaluate(rules, baseline)
+                res = session.evaluate(program, baseline)
+                res = (res, _path_tags(res.current.tags))
             except Exception as e:  # noqa: BLE001
                 res = e
             _main(self._on_evaluated, session, res)
@@ -272,8 +425,9 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         if isinstance(res, Exception):
             self.toast(f'Evaluation failed: {res}')
         else:
-            self.result = res
-            self._refresh_set_names()
+            self.result, self.path_tags = res
+            self.rule_list.set_effects(self.result.current.effects, self._eval_dirty)
+            self._refresh_tag_bar()
             self._refresh_views()
         if self._eval_dirty:
             self._evaluate()
@@ -289,62 +443,136 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
                 self._evaluate()
         return GLib.SOURCE_CONTINUE
 
-    # -- views -----------------------------------------------------------------
+    # -- results ---------------------------------------------------------------
 
-    def _refresh_set_names(self):
+    def _tag_names(self) -> list[str]:
+        names = P.mentioned_tags(self.program)
+        if self.result:
+            names += sorted((set(self.result.current.tags) | set(self.result.baseline.tags)) - set(names))
+        return names + [UNTAGGED]
+
+    def _members(self, ev, tag):
+        return ev.untagged if tag == UNTAGGED else ev.tags.get(tag, frozenset())
+
+    def _refresh_tag_bar(self):
+        names = self._tag_names()
+        if self.selected_tag not in names:
+            self.selected_tag = names[0]
+        if list(self._tag_buttons) != names:
+            while (child := self.tag_box.get_first_child()) is not None:
+                self.tag_box.remove(child)
+            self._tag_buttons = {}
+            group = None
+            for name in names:
+                b = Gtk.ToggleButton(css_classes=['flat', 'tag-tab'], group=group)
+                b.set_child(Gtk.Label(use_markup=True))
+                b.connect('toggled', self._on_tag_toggled, name)
+                group = group or b
+                self.tag_box.append(b)
+                self._tag_buttons[name] = b
         r = self.result
-        names = sorted(set(r.current.sets) | set(r.baseline.sets)) + [UNCLASSIFIED]
-        model = self.set_dropdown.get_model()
-        old = [model.get_string(i) for i in range(model.get_n_items())] if model else []
-        if names == old:
-            return
-        selected = self._selected_set()
-        self.set_dropdown.set_model(Gtk.StringList.new(names))
-        if selected in names:
-            self.set_dropdown.set_selected(names.index(selected))
+        for name, b in self._tag_buttons.items():
+            label = tag_chip(name) if name else '<b>Untagged</b>'
+            if r is not None:
+                cur, base = self._members(r.current, name), self._members(r.baseline, name)
+                label += f'  <span alpha="70%">{len(cur):,}</span>'
+                plus, minus = len(cur - base), len(base - cur)
+                if plus:
+                    label += f' <span foreground="#2ec27e">+{plus:,}</span>'
+                if minus:
+                    label += f' <span foreground="#e01b24">−{minus:,}</span>'
+            b.get_child().set_markup(label)
+            if name == self.selected_tag and not b.get_active():
+                b.set_active(True)
 
-    def _selected_set(self) -> str | None:
-        item = self.set_dropdown.get_selected_item()
-        return item.get_string() if item else None
-
-    @staticmethod
-    def _members(ev, name):
-        return ev.unclassified if name == UNCLASSIFIED else ev.sets.get(name, frozenset())
+    def _on_tag_toggled(self, button, name):
+        if button.get_active() and self.selected_tag != name:
+            self.selected_tag = name
+            self._refresh_views()
 
     def _refresh_views(self):
-        r, name = self.result, self._selected_set()
-        if r is None or name is None:
+        stmt = self.rule_editor.stmt if self.rule_editor.get_visible() else None
+        self.rule_header.set_visible(stmt is not None)
+        self.tag_bar.set_visible(stmt is None)
+        self.filter_bar.set_visible(stmt is None)
+        r = self.result
+        if stmt is not None:
+            desc = 'Group' if isinstance(stmt, P.Group) else markup(D.statement(stmt))
+            self.rule_header_label.set_markup(f'<span alpha="60%">Files for</span>  {desc}')
+        if r is None:
+            self.status_label.set_text('Scan a folder to see results' if self.session is None else 'Evaluating…')
             return
-        members = self._members(r.current, name)
-        before = self._members(r.baseline, name)
-        added, removed = members - before, before - members
 
-        # Rebuilding big list models is the slow part; skip it when nothing moved.
-        shown = (name, members, added, removed)
-        if self._shown != shown:
+        if stmt is not None:
+            eff = r.current.effects.get(stmt.uid)
+            matched_view = (self.rule_view_dropdown.get_selected() == VIEW_MATCHED
+                            or isinstance(stmt, P.Group) or not stmt.actions)
+            if eff is None:
+                paths = frozenset()
+                status = 'This statement doesn’t run (disabled, or its parent matched nothing)'
+            else:
+                paths = eff.matched if matched_view else eff.affected
+                pend = f' · {len(eff.pending):,} waiting for file details' if eff.pending else ''
+                status = f'{len(eff.matched):,} matched · {len(eff.affected):,} affected{pend}'
+            shown = _Shown(('rule', stmt.uid, matched_view), paths)
+        else:
+            tag = self.selected_tag or UNTAGGED
+            cur, base = self._members(r.current, tag), self._members(r.baseline, tag)
+            added, removed = cur - base, base - cur
+            mode = self.show_dropdown.get_selected()
+            paths = added if mode == SHOW_ADDED else removed if mode == SHOW_REMOVED else cur
+            shown = _Shown(('tag', tag, mode), paths, added, removed)
+            total = len(self.session.evaluator.universe) if self.session else 0
+            npend = len(frozenset().union(*(p for _, p in r.current.pending))) if r.current.pending else 0
+            pend = f' · {npend:,} waiting for file details' if npend else ''
+            what = 'untagged' if tag == UNTAGGED else f'tagged #{tag}'
+            status = f'{len(cur):,} {what} · {len(r.current.untagged):,} of {total:,} untagged{pend}'
+        self.status_label.set_text(status)
+
+        old = self._shown
+        if old is None or old.key != shown.key or old.paths != shown.paths:
             self._shown = shown
-            self.members_list.set_model(_string_model(sorted(members)))
-            self.added_list.set_model(_string_model(sorted(added)))
-            self.removed_list.set_model(_string_model(sorted(removed)))
-            self.added_page.set_badge_number(len(added))
-            self.removed_page.set_badge_number(len(removed))
-            self.added_page.set_needs_attention(bool(added))
-            self.removed_page.set_needs_attention(bool(removed))
+            self.files_list.set_model(Gtk.NoSelection(model=Gtk.StringList.new(sorted(shown.paths))))
+        else:
+            self._shown = shown
 
-        rows = []
-        for eff in r.current.effects:
-            if name != UNCLASSIFIED and eff.rule.set_name != name:
-                continue
-            pend = f', {eff.pending:,} pending' if eff.pending else ''
-            rows.append(f'{eff.rule.label}   →  +{len(eff.added):,} −{len(eff.removed):,}'
-                        f'  (matched {eff.matched:,}{pend})')
-        self.effects_list.set_model(_string_model(rows))
+    def _file_factory(self) -> Gtk.SignalListItemFactory:
+        f = Gtk.SignalListItemFactory()
 
-        total = len(self.session.paths) if self.session else 0
-        npend = len(frozenset().union(*(p for _, p in r.current.pending))) if r.current.pending else 0
-        pend = f' · {npend:,} awaiting facts' if npend else ''
-        self.status_label.set_text(
-            f'{len(members):,} in {name} · {len(r.current.unclassified):,} of {total:,} unclassified{pend}')
+        def setup(_f, item):
+            box = Gtk.Box(spacing=8, margin_start=10, margin_end=10, margin_top=2, margin_bottom=2)
+            box.append(Gtk.Image())
+            path = Gtk.Label(xalign=0, hexpand=True, ellipsize=1, css_classes=['path'])  # START
+            box.append(path)
+            box.append(Gtk.Label(use_markup=True, css_classes=['caption']))
+            item.set_child(box)
+
+        def bind(_f, item):
+            p = item.get_item().get_string()
+            box = item.get_child()
+            icon, path, tags = box.get_first_child(), box.get_first_child().get_next_sibling(), box.get_last_child()
+            ev = self.session.evaluator if self.session else None
+            icon.set_from_icon_name('folder-symbolic' if ev and ev.ctx.is_dir(p) else 'text-x-generic-symbolic')
+            path.set_text(p)
+            path.set_tooltip_text(p)
+            # Style the box, never box.get_parent(): wrapping the list's row
+            # widget while GTK builds it makes PyGObject free it.
+            shown = self._shown
+            for c in ('added', 'removed'):
+                box.remove_css_class(c)
+            if shown is not None and shown.key[0] == 'tag':
+                if p in shown.removed:
+                    box.add_css_class('removed')
+                elif p in shown.added:
+                    box.add_css_class('added')
+            tags.set_markup(' '.join(tag_chip(t) for t in self.path_tags.get(p, ())))
+
+        f.connect('setup', setup)
+        f.connect('bind', bind)
+        return f
+
+    def _shown_paths(self) -> list[str]:
+        return sorted(self._shown.paths) if self._shown else []
 
     # -- rulesets and filesets -------------------------------------------------
 
@@ -371,15 +599,17 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
             self._error('Could Not Open', f'{path}\n\n{e}')
             return
         self.ruleset_path = path if doc is None else None  # a snapshot opens as untitled
-        self.saved_rules = rs.rules if doc is None else []
+        self.saved_key = _key(rs.rules) if doc is None else _key([])
         self.saved_roots = rs.roots
-        self.rules = rs.rules
-        self.previous_rules = rs.rules
-        buf = self.rules_view.get_buffer()
-        buf.handler_block_by_func(self._on_rules_changed)
-        buf.set_text(ruletext.format(rs.rules))
-        buf.handler_unblock_by_func(self._on_rules_changed)
-        self._parse()
+        self.program = rs.rules
+        self.previous_program = copy.deepcopy(rs.rules)
+        self._last_key, self._last_program = _key(rs.rules), copy.deepcopy(rs.rules)
+        self._undo.clear()
+        self._redo.clear()
+        self._undo_ref = copy.deepcopy(self.program)
+        self._sync_undo_actions()
+        self.rule_list.set_program(self.program)
+        self.rule_list.select_uid(None)
         self._update_title()
 
         root = next((r for r in rs.roots if os.path.isdir(r)), None)
@@ -417,12 +647,12 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
 
     def _save_to(self, path: Path, then=None):
         try:
-            RS.save(RS.Ruleset(self.rules, self._current_roots(), path.name.split('.')[0]), path)
+            RS.save(RS.Ruleset(self.program, self._current_roots(), path.name.split('.')[0]), path)
         except Exception as e:  # noqa: BLE001
             self._error('Could Not Save', f'{path}\n\n{e}')
             return
         self.ruleset_path = path
-        self.saved_rules = self.rules
+        self.saved_key = _key(self.program)
         self.saved_roots = self._current_roots()
         self._update_title()
         self._evaluate()
@@ -446,14 +676,14 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         path = Path(gfile.get_path())
         if not path.name.endswith('.fileset.xz.json'):
             path = path.with_name(path.name + '.fileset.xz.json')
-        session, rules = self.session, self.rules
-        outputs = ({k: {session.root: sorted(v)} for k, v in self.result.current.sets.items()}
+        session, program = self.session, copy.deepcopy(self.program)
+        outputs = ({k: {session.root: sorted(v)} for k, v in self.result.current.tags.items()}
                    if self.result else None)
         self.toast(f'Writing {path.name}…')
 
         def work():
             try:
-                rs = RS.Ruleset(rules, [session.root])
+                rs = RS.Ruleset(program, [session.root])
                 fileset.save(fileset.build(rs, {session.root: str(session.store_path)},
                                            outputs=outputs), path)
                 _main(self.toast, f'Exported {path.name}')
@@ -462,21 +692,20 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
 
         threading.Thread(target=work, daemon=True, name='fc-export').start()
 
-    # -- file lists ------------------------------------------------------------
-
-    def _on_export_set(self, *_):
-        name = self._selected_set()
-        if self.result is None or name is None:
+    def _on_export_listed(self, *_):
+        if self._shown is None:
+            self.toast('Nothing listed yet')
             return
-        d = Gtk.FileDialog(title=f'Export “{name}”', initial_name=f'{name}.files0')
-        d.save(self, None, self._on_export_set_chosen, name)
+        key = self._shown.key
+        stem = ('untagged' if key[1] == UNTAGGED else key[1]) if key[0] == 'tag' else 'rule'
+        d = Gtk.FileDialog(title='Export Listed Files', initial_name=f'{stem}.files0')
+        d.save(self, None, self._on_export_listed_chosen, self._shown_paths())
 
-    def _on_export_set_chosen(self, dialog, result, name):
+    def _on_export_listed_chosen(self, dialog, result, paths):
         try:
             gfile = dialog.save_finish(result)
         except GLib.Error:
             return
-        paths = sorted(self._members(self.result.current, name))
         # NUL-separated and relative to the scanned root, for
         # `rsync -a --from0 --files-from=LIST /mnt/oldlaptop/ /archive/`.
         Path(gfile.get_path()).write_bytes(
@@ -515,7 +744,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
 
     def _on_close_response(self, _d, response):
         if response == 'discard':
-            self.saved_rules = self.rules
+            self.saved_key = _key(self.program)
             self.close()
         elif response == 'save':
             if self.ruleset_path:
@@ -530,3 +759,4 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         if self.session:
             self.session.close()  # flushes pending cache writes
             self.session = None
+

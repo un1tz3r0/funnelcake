@@ -37,193 +37,258 @@ template $FunnelcakeWindow: Adw.ApplicationWindow {
         }
       }
 
-      content: Gtk.Paned {
-        position: 420;
+      content: Gtk.Paned outer_paned {
+        position: 440;
         shrink-start-child: false;
         shrink-end-child: false;
 
         start-child: Box {
           orientation: vertical;
+          width-request: 300;
 
-          ScrolledWindow {
-            vexpand: true;
-
-            TextView rules_view {
-              monospace: true;
-              top-margin: 12;
-              bottom-margin: 12;
-              left-margin: 12;
-              right-margin: 12;
-              wrap-mode: none;
-            }
-          }
-
-          Label errors_label {
-            visible: false;
-            xalign: 0;
-            wrap: true;
-            margin-start: 12;
-            margin-end: 12;
+          Box {
+            spacing: 6;
+            margin-start: 6;
+            margin-end: 6;
             margin-top: 6;
             margin-bottom: 6;
 
-            styles [
-              "error",
-              "caption",
-            ]
+            Button {
+              tooltip-text: _("Add Rule (Ctrl+N)");
+              action-name: "win.add-rule";
+
+              child: Adw.ButtonContent {
+                icon-name: "list-add-symbolic";
+                label: _("Rule");
+              };
+            }
+
+            Button {
+              tooltip-text: _("Add Group");
+              action-name: "win.add-group";
+
+              child: Adw.ButtonContent {
+                icon-name: "view-list-bullet-symbolic";
+                label: _("Group");
+              };
+
+              styles [
+                "flat",
+              ]
+            }
+
+            Box {
+              hexpand: true;
+            }
+
+            Button {
+              icon-name: "edit-undo-symbolic";
+              tooltip-text: _("Undo (Ctrl+Z)");
+              action-name: "win.undo";
+
+              styles [
+                "flat",
+              ]
+            }
+
+            Button {
+              icon-name: "edit-redo-symbolic";
+              tooltip-text: _("Redo (Ctrl+Shift+Z)");
+              action-name: "win.redo";
+
+              styles [
+                "flat",
+              ]
+            }
+          }
+
+          Separator {}
+
+          ScrolledWindow {
+            vexpand: true;
+            hscrollbar-policy: never;
+
+            $FunnelcakeRuleList rule_list {}
           }
         };
 
-        end-child: Stack content_stack {
-          StackPage {
-            name: "empty";
+        end-child: Gtk.Paned inner_paned {
+          position: 380;
+          shrink-start-child: false;
+          shrink-end-child: false;
 
-            child: Adw.StatusPage {
-              icon-name: "folder-open-symbolic";
-              title: _("Scan a Folder");
-              description: _(
-                "Pick the root of a backed-up filesystem. Funnelcake indexes it with plocate, then the rules on the left sort every path into sets."
-              );
+          start-child: $FunnelcakeRuleEditor rule_editor {
+            visible: false;
+            width-request: 320;
+          };
 
-              child: Button {
-                label: _("Scan a Folder…");
-                halign: center;
-                action-name: "win.scan-root";
+          end-child: Stack content_stack {
+            StackPage {
+              name: "empty";
 
-                styles [
-                  "pill",
-                  "suggested-action",
-                ]
-              };
-            };
-          }
+              child: Adw.StatusPage {
+                icon-name: "folder-open-symbolic";
+                title: _("Scan a Folder");
+                description: _(
+                  "Pick the root of a backed-up filesystem. Funnelcake indexes it with plocate, then the rules on the left tag every file and folder."
+                );
 
-          StackPage {
-            name: "busy";
-
-            child: Adw.StatusPage busy_page {
-              title: _("Indexing…");
-
-              child: Adw.Spinner {
-                width-request: 32;
-                height-request: 32;
-              };
-            };
-          }
-
-          StackPage {
-            name: "results";
-
-            child: Adw.ToolbarView {
-              [top]
-              Box {
-                spacing: 6;
-                margin-start: 6;
-                margin-end: 6;
-                margin-top: 6;
-                margin-bottom: 6;
-
-                DropDown set_dropdown {
-                  tooltip-text: _("Set");
-                }
-
-                Adw.ViewSwitcher {
-                  stack: results_stack;
-                  policy: wide;
-                  hexpand: true;
-                }
-
-                DropDown baseline_dropdown {
-                  tooltip-text: _("Show changes since");
-                }
-              }
-
-              content: Adw.ViewStack results_stack {
-                Adw.ViewStackPage {
-                  name: "members";
-                  title: _("Members");
-                  icon-name: "view-list-symbolic";
-
-                  child: ScrolledWindow {
-                    ListView members_list {}
-                  };
-                }
-
-                Adw.ViewStackPage added_page {
-                  name: "added";
-                  title: _("Added");
-                  icon-name: "list-add-symbolic";
-
-                  child: ScrolledWindow {
-                    ListView added_list {}
-                  };
-                }
-
-                Adw.ViewStackPage removed_page {
-                  name: "removed";
-                  title: _("Removed");
-                  icon-name: "list-remove-symbolic";
-
-                  child: ScrolledWindow {
-                    ListView removed_list {}
-                  };
-                }
-
-                Adw.ViewStackPage {
-                  name: "rules";
-                  title: _("By Rule");
-                  icon-name: "view-list-ordered-symbolic";
-
-                  child: ScrolledWindow {
-                    ListView effects_list {}
-                  };
-                }
-              };
-
-              [bottom]
-              Box {
-                margin-start: 12;
-                margin-end: 6;
-                margin-top: 3;
-                margin-bottom: 3;
-
-                Label status_label {
-                  xalign: 0;
-                  hexpand: true;
-                  ellipsize: end;
+                child: Button {
+                  label: _("Scan a Folder…");
+                  halign: center;
+                  action-name: "win.scan-root";
 
                   styles [
-                    "dim-label",
-                    "caption",
+                    "pill",
+                    "suggested-action",
                   ]
-                }
+                };
+              };
+            }
 
-                Button workers_button {
-                  action-name: "win.show-monitor";
-                  tooltip-text: _("Worker Monitor");
+            StackPage {
+              name: "busy";
 
-                  child: Box {
+              child: Adw.StatusPage busy_page {
+                title: _("Indexing…");
+
+                child: Adw.Spinner {
+                  width-request: 32;
+                  height-request: 32;
+                };
+              };
+            }
+
+            StackPage {
+              name: "results";
+
+              child: Adw.ToolbarView {
+                [top]
+                Box {
+                  orientation: vertical;
+
+                  Box rule_header {
+                    visible: false;
                     spacing: 6;
+                    margin-start: 12;
+                    margin-end: 6;
+                    margin-top: 6;
+                    margin-bottom: 6;
 
-                    Adw.Spinner workers_spinner {
-                      visible: false;
+                    Label rule_header_label {
+                      xalign: 0;
+                      hexpand: true;
+                      wrap: true;
+                      use-markup: true;
                     }
 
-                    Label workers_label {
+                    DropDown rule_view_dropdown {
+                      valign: center;
+                      tooltip-text: _("Which files to list");
+                    }
+
+                    Button {
+                      icon-name: "window-close-symbolic";
+                      valign: center;
+                      tooltip-text: _("Show Tags (Esc)");
+                      action-name: "win.deselect";
+
                       styles [
-                        "caption",
-                        "numeric",
+                        "flat",
+                        "circular",
                       ]
                     }
-                  };
+                  }
 
-                  styles [
-                    "flat",
-                  ]
+                  ScrolledWindow tag_bar {
+                    vscrollbar-policy: never;
+                    hscrollbar-policy: automatic;
+                    propagate-natural-height: true;
+
+                    Box tag_box {
+                      spacing: 4;
+                      margin-start: 6;
+                      margin-end: 6;
+                      margin-top: 6;
+                      margin-bottom: 6;
+                    }
+                  }
+
+                  Box filter_bar {
+                    spacing: 6;
+                    margin-start: 6;
+                    margin-end: 6;
+                    margin-bottom: 6;
+
+                    DropDown show_dropdown {
+                      tooltip-text: _("Show");
+                    }
+
+                    Box {
+                      hexpand: true;
+                    }
+
+                    DropDown baseline_dropdown {
+                      tooltip-text: _("Compare with");
+                    }
+                  }
+
+                  Separator {}
                 }
-              }
-            };
-          }
+
+                content: ScrolledWindow {
+                  ListView files_list {
+                    styles [
+                      "file-list",
+                    ]
+                  }
+                };
+
+                [bottom]
+                Box {
+                  margin-start: 12;
+                  margin-end: 6;
+                  margin-top: 3;
+                  margin-bottom: 3;
+
+                  Label status_label {
+                    xalign: 0;
+                    hexpand: true;
+                    ellipsize: end;
+
+                    styles [
+                      "dim-label",
+                      "caption",
+                    ]
+                  }
+
+                  Button workers_button {
+                    action-name: "win.show-monitor";
+                    tooltip-text: _("Worker Monitor");
+
+                    child: Box {
+                      spacing: 6;
+
+                      Adw.Spinner workers_spinner {
+                        visible: false;
+                      }
+
+                      Label workers_label {
+                        styles [
+                          "caption",
+                          "numeric",
+                        ]
+                      }
+                    };
+
+                    styles [
+                      "flat",
+                    ]
+                  }
+                }
+              };
+            }
+          };
         };
       };
     };
@@ -250,7 +315,7 @@ menu primary_menu {
 
   section {
     item {
-      label: _("_Export Set as File List…");
+      label: _("_Export Listed Files…");
       action: "win.export-set";
     }
 
