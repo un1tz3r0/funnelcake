@@ -77,6 +77,20 @@ template $FunnelcakeWindow: Adw.ApplicationWindow {
               ]
             }
 
+            Button {
+              tooltip-text: _("Add If Block");
+              action-name: "win.add-if";
+
+              child: Adw.ButtonContent {
+                icon-name: "media-playlist-shuffle-symbolic";
+                label: _("If");
+              };
+
+              styles [
+                "flat",
+              ]
+            }
+
             Box {
               hexpand: true;
             }

@@ -90,6 +90,33 @@ produced each one, and whether it could be written back to the file (✎), or
 why not (read-only file or mount). Writing fields back will come with the
 plan-and-apply step: nothing is ever written while you edit rules.
 
+### Expressions, variables and If blocks
+
+Where a fixed condition isn't enough, an **Expression** condition, an
+**If** block or a **Set Field** action takes an expression built from
+chips: fields, values, tags, functions and operators, nested as needed,
+e.g. `year(image.taken) < 2015` or the template
+`Music/{safe_name(default(audio.artist, "Unknown"))}/{pad(audio.track, 2)} {file.name}`.
+Click any chip, or an empty `…` slot, to choose what goes there from a
+searchable list; only choices whose type fits the slot are offered, so
+every expression you can build is valid. Picking an operator wraps the
+chip you clicked; clicking an operator lets you change it.
+
+- **Functions** cover text (lower, replace, regex_find, safe_name, pad, …),
+  numbers, dates (year, month, format_date), paths (basename, parent,
+  common_path, relative_path), lists, logic (if, default) and provenance:
+  `is_set`, `source` (which extractor or rule a value came from),
+  `backing` (*file*, *rule*, or *write* when a rule set a field that can be
+  written back), `writable` and `inherited`.
+- **Set Field** gives a field the value of an expression, computed for each
+  matched item, and applied to it or to a relative path. `var.*` fields are
+  variables: kept per file by Funnelcake, never written anywhere. Rules
+  further down see the new values, and selecting the rule lists each file's
+  value. Setting a field an extractor can write back (✎) only *plans* the
+  write: files change only when a plan is applied.
+- **If** blocks run their rules for the items where the expression is true,
+  and an optional **else** branch for the rest.
+
 ### Extractor plugins
 
 Add file formats by dropping a `.py` file into
@@ -127,7 +154,7 @@ when opened.
 
 ## Building
 
-Runtime: Python ≥ 3.11, PyGObject, GTK ≥ 4.14, libadwaita ≥ 1.6, plocate,
+Runtime: Python ≥ 3.11, PyGObject, GTK ≥ 4.14, libadwaita ≥ 1.7, plocate,
 libmagic (`libmagic1`, called through ctypes, so no Python binding is needed).
 Optional: PyYAML for `.ruleset.yaml`; for metadata, Pillow (`python3-pil`), mutagen
 (`python3-mutagen`), ImageMagick and ffmpeg (`ffprobe`). Missing ones just
@@ -153,8 +180,8 @@ Its **Scan with Funnelcake** button opens a mounted backup here.
 ## Layout
 
 ```
-src/funnelcake/core/   GTK-free engine: program (rules + evaluator), describe, ruleset, examples, extractors (+ builtin_extractors), fileset, locate, store, scheduler, session, detect, hashing
-src/funnelcake/        Adw.Application, main window, rule list, rule editor, file details, worker monitor
+src/funnelcake/core/   GTK-free engine: program (rules + evaluator), expr (expressions + functions), describe, ruleset, examples, extractors (+ builtin_extractors), fileset, locate, store, scheduler, session, detect, hashing
+src/funnelcake/        Adw.Application, main window, rule list, rule editor, expression chips, file details, worker monitor
 src/ui/*.blp           Blueprint UI, compiled into a GResource
 data/                  desktop files, metainfo, GSettings schema, D-Bus service, icon
 tests/                 pytest for the core
@@ -162,9 +189,6 @@ tests/                 pytest for the core
 
 ## Roadmap
 
-- **Expressions:** values computed from fields, functions and operators in
-  an inline-chip editor that offers only valid tokens; `if`/`else`,
-  variables and set-field actions
 - **Inheritance:** tags and fields passed down into folders or up to them,
   with depth or condition limits, resolved when read; an Explain view that
   shows which rules and files each value came from

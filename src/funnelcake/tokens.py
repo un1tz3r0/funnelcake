@@ -13,7 +13,8 @@ from gi.repository import GLib
 TAG_COLORS = ('#1c71d8', '#2190a4', '#2ec27e', '#c88800', '#e66100', '#c01c28',
               '#c061cb', '#813d9c', '#865e3c', '#5e5c64')
 
-SYM_COLORS = {'＋': '#2ec27e', '−': '#e01b24', '✕': '#e66100', '■': '#c01c28', '→': None}
+SYM_COLORS = {'＋': '#2ec27e', '−': '#e01b24', '✕': '#e66100', '■': '#c01c28', '≔': '#9141ac',
+              '→': None}
 
 
 def tag_color(tag: str) -> str:
@@ -40,6 +41,12 @@ def markup(tokens) -> str:
             ns, _, name = text.partition('.')
             out.append(f'<span foreground="#9141ac" weight="bold">{e(ns)}</span>'
                        f'<span alpha="60%">.</span><span weight="bold">{e(name)}</span>')
+        elif kind == 'fn':
+            out.append(f'<span foreground="#1c71d8" weight="bold">{e(text)}</span>')
+        elif kind == 'lit':
+            out.append(f'<tt><span foreground="#c64600">{e(text)}</span></tt>')
+        elif kind == 'hole':
+            out.append('<span background="#e5a50a" bgalpha="35%" weight="bold">\u2009…\u2009</span>')
         elif kind == 'sym':
             color = SYM_COLORS.get(text)
             out.append(f'<span foreground="{color}" weight="bold">{e(text)}</span>' if color
@@ -49,6 +56,7 @@ def markup(tokens) -> str:
         else:
             out.append(e(text))
     text = ' '.join(out)
-    for a, b in ((' ,', ','), (' ;', ';')):
+    for a, b in ((' ,', ','), (' ;', ';'), ('</span> <span alpha="60%">(</span> ', '</span><span alpha="60%">(</span>'),
+                 (' <span alpha="60%">)</span>', '<span alpha="60%">)</span>')):
         text = text.replace(a, b)
     return text

@@ -12,10 +12,11 @@ import re
 
 from gi.repository import Adw, GLib, GObject, Gtk
 
-from .core import extractors as X, program as P
+from .core import expr as E, extractors as X, program as P
+from .expreditor import ExprEditor, field_type
 
 FIELDS = (('name', 'Name'), ('path', 'Path'), ('mime', 'Type'), ('tagged', 'Tags'), ('size', 'Size'),
-          ('field', 'Metadata'))
+          ('field', 'Metadata'), ('expr', 'Expression'))
 # Tests offered per field type, as (op, label).
 FIELD_TESTS = {
     'str': (('exists', 'is set'), ('==', 'is'), ('contains', 'contains'), ('startswith', 'starts with'),
@@ -31,7 +32,8 @@ FIELD_TESTS['float'] = FIELD_TESTS['int']
 VALUE_HINTS = {'date': 'e.g. 2015, 2015-06 or 2015-06-30', 'bool': 'true or false',
                'int': 'a number', 'float': 'a number'}
 UNITS = (('B', 1), ('KB', 1 << 10), ('MB', 1 << 20), ('GB', 1 << 30), ('TB', 1 << 40))
-OPS = ((P.ADD, 'Add Tags'), (P.REMOVE, 'Remove Tags'), (P.CLEAR, 'Clear All Tags'), (P.STOP, 'Stop'))
+OPS = ((P.ADD, 'Add Tags'), (P.REMOVE, 'Remove Tags'), (P.CLEAR, 'Clear All Tags'), (P.STOP, 'Stop'),
+       (P.SET, 'Set Field'))
 SCOPES = ((P.SELF, 'Itself'), (P.CONTENTS, 'Everything inside'), (P.BOTH, 'Itself and everything inside'))
 TARGETS = (('.', 'The matched item'), ('..', 'Its folder'), ('', 'Another path…'))
 KINDS = (('any', 'Files and folders'), ('file', 'Files only'), ('dir', 'Folders only'))
@@ -78,12 +80,14 @@ def default_condition(field: str) -> P.Condition:
         'tagged': lambda: P.Tagged(()),
         'size': lambda: P.SizeCompare('>=', 1 << 20),
         'field': lambda: P.FieldMatch('audio.artist'),
+        'expr': lambda: P.ExprCondition(E.Hole('bool')),
     }[field]()
 
 
 def field_of(c: P.Condition) -> str | None:
     return {P.NameMatch: 'name', P.PathMatch: 'path', P.MimeMatch: 'mime',
-            P.Tagged: 'tagged', P.SizeCompare: 'size', P.FieldMatch: 'field'}.get(type(c))
+            P.Tagged: 'tagged', P.SizeCompare: 'size', P.FieldMatch: 'field',
+            P.ExprCondition: 'expr'}.get(type(c))
 
 
 _catalog: list | None = None
@@ -128,7 +132,7 @@ class ConditionEditor(_Card):
     """One condition. *put(new)* replaces it; *replace(new)* also asks the
     panel to rebuild this card (the field changed); *delete()* removes it."""
 
-    def __init__(self, cond: P.Condition, put, replace, delete):
+    def __init__(self, cond: P.Condition, put, replace, delete, context=lambda: ((), ())):
         super().__init__()
         self.cond, self.put = cond, put
         # Edits accumulate here and are applied once they form a valid
@@ -173,6 +177,9 @@ class ConditionEditor(_Card):
         elif field == 'tagged':
             body.append(_entry(' '.join(cond.tags), 'Tags, separated by spaces or commas',
                                lambda t: self._set(tags=parse_tags(t))))
+        elif field == 'expr':
+            body.set_orientation(Gtk.Orientation.VERTICAL)
+            body.append(ExprEditor(cond.expr, 'bool', lambda e: self._set(expr=e), context))
         elif field == 'field':
             fi = field_info(cond.field)
             ftype = fi.type if fi else 'str'
@@ -250,17 +257,19 @@ class ConditionEditor(_Card):
 
 
 class ActionEditor(_Card):
-    def __init__(self, action: P.Action, put, delete):
+    def __init__(self, action: P.Action, put, delete, rebuild, context=lambda: ((), ())):
         super().__init__()
-        self.action, self.put = action, put
+        self.action, self.put, self.rebuild = action, put, rebuild
         top = Gtk.Box(spacing=6)
         self.append(top)
-        top.append(_dropdown(OPS, action.op, lambda o: self._set(op=o), 'What to do'))
+        top.append(_dropdown(OPS, action.op, self._set_op, 'What to do'))
         top.append(Gtk.Box(hexpand=True))
         top.append(_remove_button('Remove Action', delete))
         self.tags = _entry(' '.join(action.tags), 'Tags, separated by spaces or commas',
                            lambda t: self._set(tags=parse_tags(t)))
         self.append(self.tags)
+        if action.op == P.SET:
+            self._set_editors(action, context)
 
         grid = Gtk.Grid(column_spacing=6, row_spacing=6)
         self.append(grid)
@@ -279,6 +288,40 @@ class ActionEditor(_Card):
         grid.attach(scope, 1, 2, 1, 1)
         self._sync()
 
+    def _set_editors(self, a, context):
+        self.append(Gtk.Label(label='Field', xalign=0, css_classes=['dim-label', 'caption']))
+        self.field_ed = ExprEditor(E.Field(a.field) if a.field else E.Hole('field'), 'field',
+                                   self._set_field, context)
+        self.append(self.field_ed)
+        self.append(Gtk.Label(label='Value', xalign=0, css_classes=['dim-label', 'caption']))
+        want = field_type(a.field) if a.field else 'any'
+        self.append(ExprEditor(a.value or E.Hole(want), 'any' if want in ('any', 'text') else want,
+                               lambda e: self._set(value=e), context))
+        fi = field_info(a.field) if a.field else None
+        if fi is not None and fi.writable:
+            warn = Gtk.Label(
+                label='✎ This field can be written back to files. Setting it plans a write; '
+                      'files only change when you apply the plan.',
+                xalign=0, wrap=True, css_classes=['caption', 'warning'])
+            self.append(warn)
+        elif a.field and not a.field.startswith('var.') and fi is not None:
+            self.append(Gtk.Label(label='Kept by Funnelcake only: this field can’t be written to files.',
+                                  xalign=0, wrap=True, css_classes=['caption', 'dim-label']))
+
+    def _set_field(self, e):
+        key = e.key if isinstance(e, E.Field) else ''
+        self._set(field=key)
+        GLib.idle_add(lambda: self.rebuild() and False)  # value type and warning depend on it
+
+    def _set_op(self, op):
+        was = self.action.op
+        if op == P.SET and was != P.SET:
+            self._set(op=op, field='var.value', value=E.Hole('any'))
+        else:
+            self._set(op=op)
+        if (op == P.SET) != (was == P.SET):
+            GLib.idle_add(lambda: self.rebuild() and False)
+
     def _set_target_preset(self, key):
         self.target_entry.set_visible(key == '')
         if key:
@@ -292,9 +335,12 @@ class ActionEditor(_Card):
 
     def _set(self, **changes):
         a = self.action
-        fields = {'op': a.op, 'tags': a.tags, 'target': a.target, 'scope': a.scope}
+        fields = {'op': a.op, 'tags': a.tags, 'target': a.target, 'scope': a.scope,
+                  'field': a.field, 'value': a.value}
         fields.update(changes)
-        if fields['op'] in (P.CLEAR, P.STOP):
+        if fields['op'] != P.SET:
+            fields['field'], fields['value'] = '', None
+        if fields['op'] in (P.CLEAR, P.STOP, P.SET):
             fields['tags'] = ()
         elif not fields['tags']:
             fields['tags'] = parse_tags(self.tags.get_text())
@@ -307,6 +353,7 @@ class RuleEditor(Gtk.Box):
     __gtype_name__ = 'FunnelcakeRuleEditor'
     __gsignals__ = {
         'changed': (GObject.SignalFlags.RUN_FIRST, None, ()),
+        'structure-changed': (GObject.SignalFlags.RUN_FIRST, None, ()),  # rows appear or vanish
         'close': (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
@@ -317,6 +364,8 @@ class RuleEditor(Gtk.Box):
         self.set_orientation(Gtk.Orientation.VERTICAL)
         self.add_css_class('rule-editor')
         self.stmt: P.Statement | None = None
+        #: () -> (known tags, known variable keys), for expression editors
+        self.context = lambda: ((), ())
         header = Gtk.Box(spacing=6, margin_start=12, margin_end=6, margin_top=6, margin_bottom=6)
         self.title = Gtk.Label(xalign=0, hexpand=True, css_classes=['heading'])
         header.append(self.title)
@@ -345,7 +394,24 @@ class RuleEditor(Gtk.Box):
         about.add(note)
         page.append(about)
 
-        if isinstance(stmt, P.Rule):
+        if isinstance(stmt, P.If):
+            self.title.set_text('If')
+            cond = Adw.PreferencesGroup(
+                title='Condition',
+                description='The rules inside run for the items in scope where this is true; the '
+                            'else branch runs for the rest.')
+            cond.add(ExprEditor(stmt.cond, 'bool', self._set_if_cond, self.context))
+            page.append(cond)
+            branches = Adw.PreferencesGroup()
+            sw = Adw.SwitchRow(title='Else branch', subtitle='Rules for items where the condition is false',
+                               active=stmt.has_else)
+            sw.connect('notify::active', lambda r, _p: self._set_attr('has_else', r.get_active(), structure=True))
+            branches.add(sw)
+            page.append(branches)
+            add = Adw.PreferencesGroup()
+            add.add(self._action_row('Add Rule Inside', 'win.stmt-add-child', stmt.uid))
+            page.append(add)
+        elif isinstance(stmt, P.Rule):
             page.append(self._match_group(stmt))
             page.append(self._actions_group(stmt))
             sub = Adw.PreferencesGroup(
@@ -388,7 +454,7 @@ class RuleEditor(Gtk.Box):
         for i, c in enumerate(r.conditions):
             g.add(ConditionEditor(c, lambda new, i=i: self._put_cond(i, new),
                                   lambda new, i=i: self._put_cond(i, new, rebuild=True),
-                                  lambda i=i: self._del_cond(i)))
+                                  lambda i=i: self._del_cond(i), self.context))
         if not r.conditions:
             g.add(Gtk.Label(label='No conditions: matches everything in scope.', xalign=0,
                             margin_top=8, margin_bottom=8, margin_start=12, css_classes=['dim-label']))
@@ -399,7 +465,8 @@ class RuleEditor(Gtk.Box):
         g = Adw.PreferencesGroup(title='Actions',
                                  description='What to do to each match, or to a path relative to it.')
         for i, a in enumerate(r.actions):
-            g.add(ActionEditor(a, lambda new, i=i: self._put_action(i, new), lambda i=i: self._del_action(i)))
+            g.add(ActionEditor(a, lambda new, i=i: self._put_action(i, new), lambda i=i: self._del_action(i),
+                               lambda: self.set_statement(self.stmt), self.context))
         if not r.actions:
             g.add(Gtk.Label(label='No actions yet.', xalign=0, margin_top=8, margin_bottom=8,
                             margin_start=12, css_classes=['dim-label']))
@@ -419,8 +486,12 @@ class RuleEditor(Gtk.Box):
 
     # -- edits -----------------------------------------------------------
 
-    def _set_attr(self, name, value):
+    def _set_attr(self, name, value, structure=False):
         setattr(self.stmt, name, value)
+        self.emit('structure-changed' if structure else 'changed')
+
+    def _set_if_cond(self, e):
+        self.stmt.cond = e
         self.emit('changed')
 
     def _put_cond(self, i, new, rebuild=False):

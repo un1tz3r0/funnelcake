@@ -150,6 +150,8 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         self.rule_list.connect('move-requested', self._on_move_requested)
         self.rule_list.connect('add-requested', lambda _l, uid, where: self._add(P.Rule(), uid, where))
         self.rule_editor.connect('changed', self._on_editor_changed)
+        self.rule_editor.connect('structure-changed', lambda *_: self._changed(structure=True))
+        self.rule_editor.context = self._expr_context
         self.rule_editor.connect('close', lambda *_: self.rule_list.select_uid(None))
         self.rule_list.set_program(self.program)
 
@@ -160,6 +162,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
                          ('show-monitor', self._on_show_monitor),
                          ('add-rule', lambda *_: self._add(P.Rule(), self.rule_list.selected_uid())),
                          ('add-group', lambda *_: self._add(P.Group(), self.rule_list.selected_uid())),
+                         ('add-if', lambda *_: self._add(P.If(), self.rule_list.selected_uid())),
                          ('undo', self._on_undo), ('redo', self._on_redo),
                          ('deselect', lambda *_: self.rule_list.select_uid(None)),
                          ('delete-selected', self._on_delete_selected)):
@@ -168,6 +171,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
             self.add_action(a)
         for name, cb in (('stmt-add-below', lambda uid: self._add(P.Rule(), uid)),
                          ('stmt-add-group-below', lambda uid: self._add(P.Group(), uid)),
+                         ('stmt-add-if-below', lambda uid: self._add(P.If(), uid)),
                          ('stmt-add-child', lambda uid: self._add(P.Rule(), uid, 'end')),
                          ('stmt-wrap', self._wrap), ('stmt-duplicate', self._duplicate),
                          ('stmt-up', lambda uid: self._nudge(uid, -1)),
@@ -236,6 +240,14 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
     def _on_editor_changed(self, editor):
         if editor.stmt is not None:
             self._changed(uid=editor.stmt.uid)
+
+    def _expr_context(self):
+        """Known tags and variables, offered by expression editors."""
+        tags = P.mentioned_tags(self.program)
+        if self.result:
+            tags += sorted(set(self.result.current.tags) - set(tags))
+        variables = sorted(k for k in P.assigned_fields(self.program) if k.startswith('var.'))
+        return tags, variables
 
     def _select(self, uid):
         GLib.idle_add(lambda: self.rule_list.select_uid(uid) and False)
@@ -510,7 +522,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         if stmt is not None:
             eff = r.current.effects.get(stmt.uid)
             matched_view = (self.rule_view_dropdown.get_selected() == VIEW_MATCHED
-                            or isinstance(stmt, P.Group) or not stmt.actions)
+                            or not isinstance(stmt, P.Rule) or not stmt.actions)
             if eff is None:
                 paths = frozenset()
                 status = 'This statement doesn’t run (disabled, or its parent matched nothing)'
@@ -519,6 +531,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
                 pend = f' · {len(eff.pending):,} waiting for file details' if eff.pending else ''
                 status = f'{len(eff.matched):,} matched · {len(eff.affected):,} affected{pend}'
             shown = _Shown(('rule', stmt.uid, matched_view), paths)
+            shown.fields = [a.field for a in getattr(stmt, 'actions', ()) if a.op == P.SET and a.field]
         else:
             tag = self.selected_tag or UNTAGGED
             cur, base = self._members(r.current, tag), self._members(r.baseline, tag)
@@ -569,7 +582,17 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
                     box.add_css_class('removed')
                 elif p in shown.added:
                     box.add_css_class('added')
-            tags.set_markup(' '.join(tag_chip(t) for t in self.path_tags.get(p, ())))
+            fields = getattr(shown, 'fields', None) if shown is not None else None
+            if fields and self.result is not None:
+                # A Set rule is selected: show the values it gives each file.
+                parts = []
+                for key in fields:
+                    hit = self.result.current.fields.get(key, {}).get(p)
+                    value = GLib.markup_escape_text(str(hit[0])) if hit else '<i>unset</i>'
+                    parts.append(markup([('field', key)]) + f' <span alpha="60%">=</span> <tt>{value}</tt>')
+                tags.set_markup('   '.join(parts))
+            else:
+                tags.set_markup(' '.join(tag_chip(t) for t in self.path_tags.get(p, ())))
 
         f.connect('setup', setup)
         f.connect('bind', bind)
@@ -581,7 +604,9 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         item = view.get_model().get_item(position)
         if item is not None:
             path = item.get_string()
-            FileDetails(self.session, path, self.path_tags.get(path, [])).present(self)
+            set_by_rules = {k: v[path] for k, v in self.result.current.fields.items() if path in v} \
+                if self.result else {}
+            FileDetails(self.session, path, self.path_tags.get(path, []), set_by_rules).present(self)
 
     def _shown_paths(self) -> list[str]:
         return sorted(self._shown.paths) if self._shown else []

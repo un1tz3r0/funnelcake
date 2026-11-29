@@ -36,6 +36,14 @@ Conditions are one-key tables plus options: ``{name = P}`` and
 ``{stop = true}``, with optional ``target`` (default ".") and ``scope``
 (self | contents | both).
 
+An If statement is ``type = "if"`` with ``cond = EXPR``, ``children`` and
+optionally ``else``. A Set action is ``{set = "var.dest", value = EXPR}``.
+Expressions are one-key tables: ``{lit = V}``, ``{field = "audio.artist"}``,
+``{tag = "junk"}``, ``{fn = "lower", args = [E]}``, ``{op = "and", args =
+[E, E]}``, ``{template = ["Music/", {field = "audio.artist"}]}`` and
+``{hole = "bool"}`` for a slot not filled in yet. Conditions can be
+``{expr = EXPR}``.
+
 Version 1 rulesets (``+set``/``-set`` rules over flat matchers) are
 converted on load.
 """
@@ -47,7 +55,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import program as P
+from . import expr as E, program as P
 
 FORMAT = 'funnelcake-ruleset'
 VERSION = 2
@@ -58,6 +66,51 @@ class Ruleset:
     rules: list[P.Statement] = field(default_factory=list)
     roots: list[str] = field(default_factory=list)
     name: str = ''
+
+
+# -- expressions <-> plain data ------------------------------------------------
+
+def expr_to_data(e: E.Expr) -> dict:
+    if isinstance(e, E.Lit):
+        return {'lit': e.value}
+    if isinstance(e, E.Field):
+        return {'field': e.key}
+    if isinstance(e, E.TagRef):
+        return {'tag': e.tag}
+    if isinstance(e, E.Call):
+        return {'fn': e.fn, 'args': [expr_to_data(a) for a in e.args]}
+    if isinstance(e, E.Op):
+        return {'op': e.op, 'args': [expr_to_data(a) for a in e.args]}
+    if isinstance(e, E.Template):
+        return {'template': [p if isinstance(p, str) else expr_to_data(p) for p in e.parts]}
+    if isinstance(e, E.Hole):
+        return {'hole': e.want}
+    raise TypeError(f'cannot serialize {e!r}')
+
+
+def expr_from_data(d) -> E.Expr:
+    if not isinstance(d, dict):
+        raise ValueError(f'expression must be a table, got {d!r}')
+    if 'lit' in d:
+        v = d['lit']
+        if not isinstance(v, (str, int, float, bool)):
+            raise ValueError(f'bad literal {v!r}')
+        return E.Lit(v)
+    if 'field' in d:
+        return E.Field(str(d['field']))
+    if 'tag' in d:
+        return E.TagRef(str(d['tag']))
+    if 'fn' in d:
+        return E.Call(str(d['fn']), tuple(expr_from_data(a) for a in d.get('args', [])))
+    if 'op' in d:
+        if d['op'] not in E.OPS:
+            raise ValueError(f'unknown operator {d["op"]!r}')
+        return E.Op(d['op'], tuple(expr_from_data(a) for a in d.get('args', [])))
+    if 'template' in d:
+        return E.Template(tuple(p if isinstance(p, str) else expr_from_data(p) for p in d['template']))
+    if 'hole' in d:
+        return E.Hole(str(d['hole']))
+    raise ValueError(f'unknown expression {d!r}')
 
 
 # -- conditions <-> plain data -------------------------------------------------
@@ -79,6 +132,8 @@ def cond_to_data(c: P.Condition) -> dict:
             d['mode'] = c.mode
     elif isinstance(c, P.KindIs):
         d = {'kind': c.kind}
+    elif isinstance(c, P.ExprCondition):
+        d = {'expr': expr_to_data(c.expr)}
     elif isinstance(c, P.FieldMatch):
         d = {'field': c.field}
         if c.op != 'exists':
@@ -94,7 +149,7 @@ def cond_to_data(c: P.Condition) -> dict:
 
 
 _COND_KEYS = ('name', 'path', 'mime', 'size_at_least', 'size_below', 'tagged', 'kind', 'field',
-              'all', 'any')
+              'expr', 'all', 'any')
 
 
 def cond_from_data(d: dict) -> P.Condition:
@@ -118,6 +173,8 @@ def cond_from_data(d: dict) -> P.Condition:
         return P.Tagged(tuple(_str_list(v)), d.get('mode', 'any'), neg)
     if k == 'kind':
         return P.KindIs(str(v), neg)
+    if k == 'expr':
+        return P.ExprCondition(expr_from_data(v), neg)
     if k == 'field':
         return P.FieldMatch(str(v), str(d.get('op', 'exists')), str(d.get('value', '')), neg)
     parts = tuple(cond_from_data(x) for x in v)
@@ -131,7 +188,10 @@ def _str_list(v) -> list[str]:
 
 
 def action_to_data(a: P.Action) -> dict:
-    d: dict = {a.op: list(a.tags) if a.op in (P.ADD, P.REMOVE) else True}
+    if a.op == P.SET:
+        d: dict = {'set': a.field, 'value': expr_to_data(a.value or E.Hole())}
+    else:
+        d = {a.op: list(a.tags) if a.op in (P.ADD, P.REMOVE) else True}
     if a.target not in ('', '.'):
         d['target'] = a.target
     if a.scope != P.SELF:
@@ -140,13 +200,16 @@ def action_to_data(a: P.Action) -> dict:
 
 
 def action_from_data(d: dict) -> P.Action:
-    ops = [k for k in (P.ADD, P.REMOVE, P.CLEAR, P.STOP) if k in d]
+    ops = [k for k in (P.ADD, P.REMOVE, P.CLEAR, P.STOP, P.SET) if k in d]
     if len(ops) != 1:
-        raise ValueError(f'action needs exactly one of add, remove, clear, stop: {d!r}')
+        raise ValueError(f'action needs exactly one of add, remove, clear, stop, set: {d!r}')
     op = ops[0]
     scope = d.get('scope', P.SELF)
     if scope not in (P.SELF, P.CONTENTS, P.BOTH):
         raise ValueError(f'unknown scope {scope!r}')
+    if op == P.SET:
+        return P.Action(op, (), str(d.get('target', '.')), scope, str(d['set']),
+                        expr_from_data(d.get('value', {'hole': 'any'})))
     tags = tuple(_str_list(d[op])) if op in (P.ADD, P.REMOVE) else ()
     return P.Action(op, tags, str(d.get('target', '.')), scope)
 
@@ -157,6 +220,8 @@ def stmt_to_data(s: P.Statement) -> dict:
     d: dict = {}
     if isinstance(s, P.Group):
         d['type'] = 'group'
+    elif isinstance(s, P.If):
+        d['type'] = 'if'
     if s.note:
         d['note'] = s.note
     if not s.enabled:
@@ -168,8 +233,12 @@ def stmt_to_data(s: P.Statement) -> dict:
             d['match'] = s.match
         d['when'] = [cond_to_data(c) for c in s.conditions]
         d['do'] = [action_to_data(a) for a in s.actions]
+    if isinstance(s, P.If):
+        d['cond'] = expr_to_data(s.cond)
     if s.children:
         d['children'] = [stmt_to_data(c) for c in s.children]
+    if isinstance(s, P.If) and s.has_else:
+        d['else'] = [stmt_to_data(c) for c in s.else_children]
     return d
 
 
@@ -179,6 +248,9 @@ def stmt_from_data(d: dict) -> P.Statement:
     kind = d.get('type', 'rule')
     if kind == 'group':
         return P.Group(children, enabled, note)
+    if kind == 'if':
+        return P.If(expr_from_data(d.get('cond', {'hole': 'bool'})), children,
+                    [stmt_from_data(c) for c in d.get('else', [])], 'else' in d, enabled, note)
     if kind != 'rule':
         raise ValueError(f'unknown statement type {kind!r}')
     kinds = d.get('kinds', 'any')
@@ -335,7 +407,7 @@ def _toml_value(v) -> str:
 
 #: Keys whose lists of tables are written as ``[[key]]`` blocks; other lists
 #: of tables (conditions, actions) stay inline.
-_TABLE_ARRAYS = ('roots', 'rules', 'children')
+_TABLE_ARRAYS = ('roots', 'rules', 'children', 'else')
 
 
 def toml_dumps(data: dict) -> str:

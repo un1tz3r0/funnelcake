@@ -15,6 +15,14 @@ Statements:
   after it, scoped to what it matched: a matched folder and everything in
   it, with anchored path patterns starting at that folder.
 * :class:`Group`: a ``{ }`` block that only groups its children.
+* :class:`If`: runs its children for the paths where an expression is
+  true, and its else-children for the rest.
+
+Rules can also *set fields* (``var.dest``, ``audio.artist``) to the value
+of an expression, evaluated for each matched path. Later conditions and
+expressions see those values, which take precedence over what extractors
+read from files. Setting a field an extractor can write back is recorded
+as a planned write (see the plan-and-apply step); evaluation never writes.
 
 Conditions are frozen, hashable expression nodes. Path-only conditions are
 memoized over the whole index, so live editing re-matches only the
@@ -32,6 +40,8 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from typing import Iterable, Protocol, Union
+
+from . import expr as E
 
 
 class Facts(Protocol):
@@ -114,11 +124,21 @@ def check_pattern(syntax: str, pattern: str) -> str | None:
 
 
 class Ctx:
-    """What conditions may ask about a path besides its facts."""
+    """What conditions may ask about a path besides its facts: whether it
+    is a folder, and (during an evaluation) the tags and fields statements
+    above have set."""
 
     def __init__(self, dirs: frozenset[str], facts: Facts):
         self.dirs = dirs
         self.facts = facts
+        self.tags: dict[str, set[str]] = {}
+        #: field key -> path -> (value, statement uid, label)
+        self.assigned: dict[str, dict[str, tuple]] = {}
+        self.labels: dict[str, str] = {}
+
+    def env(self, path: str) -> 'E.Env':
+        return E.Env(path, self.tags, lambda k, p: _expr_field(k, p, self),
+                     lambda k, p: provenance(k, p, self))
 
     def is_dir(self, path: str) -> bool:
         if path in self.dirs:
@@ -248,7 +268,7 @@ class SizeCompare(Condition):
 FILE_FIELD_FACTS = {'name': (), 'extension': (), 'size': ('size',), 'modified': ('mtime_ns',),
                     'mime': ('mime',), 'description': ('magic',)}
 META = 'meta:'
-MISSING = object()  # a known absence, as opposed to None = not known yet
+from .expr import MISSING  # noqa: E402 - a known absence, as opposed to None = not known yet
 
 
 def field_needs(key: str) -> frozenset[str]:
@@ -261,12 +281,21 @@ def field_needs(key: str) -> frozenset[str]:
 def read_field(key: str, path: str, ctx: 'Ctx'):
     """The value of field *key* for *path*: a value, MISSING, or None if
     the facts it depends on aren't known yet."""
+    hit = ctx.assigned.get(key)
+    if hit is not None:
+        v = hit.get(path)
+        if v is not None:
+            return v[0]
     ns, _, name = key.partition('.')
+    if ns == 'var':
+        return MISSING
     facts = ctx.facts
     if ns == 'file':
         base = path[path.rfind('/') + 1:]
         if name == 'name':
             return base
+        if name == 'path':
+            return path
         if name == 'extension':
             dot = base.rfind('.')
             return base[dot + 1:].lower() if dot > 0 else MISSING
@@ -292,6 +321,31 @@ def read_field(key: str, path: str, ctx: 'Ctx'):
         return MISSING if ctx.is_dir(path) else None
     v = rec.values.get(name, MISSING) if rec.values else MISSING
     return MISSING if v is None else v
+
+
+def _expr_field(key, path, ctx):
+    v = read_field(key, path, ctx)
+    return E.PENDING if v is None else v
+
+
+def provenance(key: str, path: str, ctx: Ctx) -> tuple[str, str, bool, bool]:
+    """(source, backing, writable, inherited) of field *key* on *path*.
+
+    backing is "file" (read from the file), "rule" (set by a rule, kept by
+    Funnelcake), "write" (set by a rule on a field that would be written
+    back to the file) or "none"."""
+    ns, _, name = key.partition('.')
+    rec = ctx.facts.get(path, META + ns) if ns not in ('file', 'var') else None
+    can_write = bool(rec is not None and rec.extractor and name in rec.writable)
+    hit = ctx.assigned.get(key, {}).get(path)
+    if hit is not None:
+        return (hit[2] or 'rule', 'write' if can_write else 'rule', can_write, False)
+    if ns == 'file':
+        v = read_field(key, path, ctx)
+        return ('file system', 'file' if v not in (None, MISSING) else 'none', False, False)
+    if rec is None or not rec.extractor or name not in (rec.values or {}):
+        return ('', 'none', can_write, False)
+    return (rec.extractor, 'file', can_write, False)
 
 
 FIELD_OPS = ('exists', '==', 'contains', 'startswith', 'endswith', 'glob', 'regex',
@@ -372,6 +426,23 @@ class FieldMatch(Condition):
 
 
 @dataclass(frozen=True)
+class ExprCondition(Condition):
+    """True where an expression is true (see :mod:`expr`)."""
+
+    expr: E.Expr
+    negate: bool = False
+
+    def __post_init__(self):
+        needs = frozenset()
+        for k in E.fields_used(self.expr):
+            needs |= field_needs(k)
+        object.__setattr__(self, 'needs', needs)
+
+    def test(self, path, sub, ctx):
+        return E.truth(self.expr, ctx.env(path))
+
+
+@dataclass(frozen=True)
 class Tagged(Condition):
     """Has any (or all) of *tags*, as applied by the statements above."""
 
@@ -413,7 +484,7 @@ def _base_dependent(c: Condition) -> bool:
 # --------------------------------------------------------------------------
 # Actions and statements
 
-ADD, REMOVE, CLEAR, STOP = 'add', 'remove', 'clear', 'stop'
+ADD, REMOVE, CLEAR, STOP, SET = 'add', 'remove', 'clear', 'stop', 'set'
 SELF, CONTENTS, BOTH = 'self', 'contents', 'both'
 
 
@@ -424,12 +495,16 @@ class Action:
     *target* is a path relative to the matched path (``.`` the path itself,
     ``..`` its folder, ``../build``, ``sub/dir``). *scope* picks the target
     itself, everything inside it, or both. ``stop`` keeps all later
-    statements from matching or touching its targets."""
+    statements from matching or touching its targets. ``set`` gives field
+    *field* the value of *value*, evaluated for the matched path (so a
+    folder's contents can all get a value computed from the folder)."""
 
     op: str
     tags: tuple[str, ...] = ()
     target: str = '.'
     scope: str = SELF
+    field: str = ''
+    value: E.Expr | None = None
 
 
 def _new_uid() -> str:
@@ -456,14 +531,39 @@ class Group:
     uid: str = field(default_factory=_new_uid)
 
 
-Statement = Union[Rule, Group]
+@dataclass(eq=False)
+class If:
+    cond: E.Expr = field(default_factory=lambda: E.Hole('bool'))
+    children: list['Statement'] = field(default_factory=list)
+    else_children: list['Statement'] = field(default_factory=list)
+    has_else: bool = False
+    enabled: bool = True
+    note: str = ''
+    uid: str = field(default_factory=_new_uid)
+
+
+Statement = Union[Rule, Group, If]
+
+
+def blocks(s: Statement) -> list[list[Statement]]:
+    """The statement lists inside *s*: one, or two for an If with else."""
+    if isinstance(s, If):
+        return [s.children, s.else_children]
+    return [s.children]
 
 
 def walk(stmts: Iterable[Statement], depth: int = 0):
     """Yield (statement, depth, parent list) depth-first, in program order."""
     for s in stmts:
         yield s, depth, stmts
-        yield from walk(s.children, depth + 1)
+        for b in blocks(s):
+            yield from walk(b, depth + 1)
+
+
+def assigned_fields(stmts: Iterable[Statement]) -> set[str]:
+    """Every field a Set action anywhere in the program assigns."""
+    return {a.field for s, _d, _p in walk(stmts) if isinstance(s, Rule)
+            for a in s.actions if a.op == SET and a.field}
 
 
 def mentioned_tags(stmts: Iterable[Statement]) -> list[str]:
@@ -473,11 +573,15 @@ def mentioned_tags(stmts: Iterable[Statement]) -> list[str]:
     def cond(c):
         if isinstance(c, Tagged):
             seen.update(dict.fromkeys(c.tags))
+        elif isinstance(c, ExprCondition):
+            seen.update(dict.fromkeys(sorted(E.tags_used(c.expr))))
         elif isinstance(c, (AllOf, AnyOf)):
             for p in c.parts:
                 cond(p)
 
     for s, _d, _p in walk(stmts):
+        if isinstance(s, If):
+            seen.update(dict.fromkeys(sorted(E.tags_used(s.cond))))
         if isinstance(s, Rule):
             for c in s.conditions:
                 cond(c)
@@ -521,6 +625,7 @@ class Effect:
     added: dict[str, frozenset[str]]
     removed: dict[str, frozenset[str]]
     pending: frozenset[str]
+    assigned: dict[str, frozenset[str]] = field(default_factory=dict)  # field -> paths set
 
     @property
     def n_added(self) -> int:
@@ -537,6 +642,8 @@ class Evaluation:
     untagged: frozenset[str]
     effects: dict[str, Effect]                 # by statement uid
     stopped: frozenset[str] = frozenset()
+    #: field key -> path -> (value, statement uid, label), as set by rules
+    fields: dict[str, dict[str, tuple]] = field(default_factory=dict)
     #: (facts needed, paths waiting on them), for the background scheduler.
     pending: list[tuple[frozenset[str], frozenset[str]]] = field(default_factory=list)
 
@@ -683,6 +790,15 @@ class Evaluator:
             yes, pend = _combine([self._select(p, scope, tags) for p in c.parts],
                                  isinstance(c, AllOf), paths)
             return (paths - yes - pend if c.negate else yes), pend
+        if self._stateful(c):
+            yes, pend = set(), set()
+            for p in paths:
+                r = self._test(c, p, scope.sub(p))
+                if r:
+                    yes.add(p)
+                elif r is None:
+                    pend.add(p)
+            return yes, pend
         if scope.bases is None or not c.base_dependent:
             hit = self._cache.get(c)
             if hit is None:
@@ -706,6 +822,19 @@ class Evaluator:
             elif r is None:
                 pend.add(p)
         return yes, pend
+
+    _assigned_now: frozenset[str] = frozenset()
+
+    def _stateful(self, c: Condition) -> bool:
+        """Depends on what statements above did (fields they set, tags),
+        so it can't be memoized across evaluations."""
+        if isinstance(c, FieldMatch):
+            return c.field in self._assigned_now or c.field.startswith('var.')
+        if isinstance(c, ExprCondition):
+            used = E.fields_used(c.expr)
+            return bool(E.tags_used(c.expr) or used & self._assigned_now
+                        or any(k.startswith('var.') for k in used))
+        return False
 
     def _match(self, rule: Rule, scope: _Scope, tags) -> tuple[frozenset[str], frozenset[str]]:
         conds = list(rule.conditions)
@@ -762,6 +891,15 @@ class Evaluator:
         effects: dict[str, Effect] = {}
         pending: dict[frozenset[str], set[str]] = {}
         state = {'stopped': set(), 'live': self.universe}
+        ctx = self.ctx
+        ctx.tags, ctx.assigned = tags, {}
+        self._assigned_now = frozenset(assigned_fields(program))
+
+        def subscope(scope: _Scope, paths) -> _Scope:
+            paths = frozenset(paths)
+            if scope.bases is None:
+                return _Scope(paths, None)
+            return _Scope(paths, {p: scope.bases[p] for p in paths})
 
         def run(stmts, scope: _Scope):
             for s in stmts:
@@ -772,6 +910,20 @@ class Evaluator:
                 if isinstance(s, Group):
                     run(s.children, scope)
                     continue
+                if isinstance(s, If):
+                    cond = ExprCondition(s.cond)
+                    yes, pend = self._select(cond, scope, tags)
+                    yes, pend = frozenset(yes), frozenset(pend)
+                    if pend and cond.needs - {'kind'}:
+                        pending.setdefault(cond.needs, set()).update(pend)
+                    effects[s.uid] = Effect(yes, frozenset(), {}, {}, pend)
+                    if s.children and yes:
+                        run(s.children, subscope(scope, yes))
+                    if s.has_else and s.else_children:
+                        no = scope.paths - yes - pend
+                        if no:
+                            run(s.else_children, subscope(scope, no))
+                    continue
                 matched, pend = self._match(s, scope, tags)
                 if pend:
                     for c in s.conditions:
@@ -780,10 +932,19 @@ class Evaluator:
                             pending.setdefault(needs, set()).update(pend)
                 added: dict[str, set[str]] = {}
                 removed: dict[str, set[str]] = {}
+                assigned: dict[str, set[str]] = {}
                 affected: set[str] = set()
                 stop_now: set[str] = set()
                 live = state['live']
                 for a in s.actions:
+                    if a.op == SET:
+                        waiting = self._set_field(s, a, matched, live, affected, assigned)
+                        if waiting:
+                            pend = pend | waiting
+                            needs = frozenset().union(*(field_needs(k) for k in E.fields_used(a.value)))
+                            if needs - {'kind'}:
+                                pending.setdefault(needs, set()).update(waiting)
+                        continue
                     targets = self._targets(matched, a, live) if matched else set()
                     affected |= targets
                     if a.op == ADD:
@@ -810,13 +971,43 @@ class Evaluator:
                     state['live'] = state['live'] - stop_now
                 effects[s.uid] = Effect(matched, frozenset(affected),
                                         {k: frozenset(v) for k, v in added.items()},
-                                        {k: frozenset(v) for k, v in removed.items()}, pend)
+                                        {k: frozenset(v) for k, v in removed.items()}, frozenset(pend),
+                                        {k: frozenset(v) for k, v in assigned.items()})
 
-        run(program, _Scope(self.universe, None))
+        try:
+            run(program, _Scope(self.universe, None))
+        finally:
+            fields, ctx.tags, ctx.assigned = ctx.assigned, {}, {}
+            self._assigned_now = frozenset()
         frozen = {k: frozenset(v) for k, v in tags.items()}
         tagged = frozenset().union(*frozen.values()) if frozen else frozenset()
-        return Evaluation(frozen, self.universe - tagged, effects, frozenset(state['stopped']),
+        return Evaluation(frozen, self.universe - tagged, effects, frozenset(state['stopped']), fields,
                           [(k, frozenset(v)) for k, v in pending.items()])
+
+    def _set_field(self, rule: Rule, a: Action, matched, live, affected, assigned) -> set[str]:
+        """Apply a Set action; return the matched paths whose value is pending."""
+        if not a.field or a.value is None or not matched:
+            return set()
+        ctx = self.ctx
+        store = ctx.assigned.setdefault(a.field, {})
+        label = rule.note or 'rule'
+        done = assigned.setdefault(a.field, set())
+        simple = a.target in ('', '.') and a.scope == SELF
+        waiting = set()
+        for m in matched:
+            v = E.evaluate(a.value, ctx.env(m))
+            if v is E.PENDING:
+                waiting.add(m)
+                continue
+            targets = ({m} & live) if simple else self._targets(frozenset((m,)), a, live)
+            for t in targets:
+                if v is MISSING:
+                    store.pop(t, None)
+                else:
+                    store[t] = (v, rule.uid, label)
+            affected |= targets
+            done |= targets
+        return waiting
 
 
 def _combine(results, conj: bool, paths):
@@ -849,9 +1040,10 @@ def find(stmts: list[Statement], uid: str) -> tuple[list[Statement], int] | None
     for i, s in enumerate(stmts):
         if s.uid == uid:
             return stmts, i
-        hit = find(s.children, uid)
-        if hit:
-            return hit
+        for b in blocks(s):
+            hit = find(b, uid)
+            if hit:
+                return hit
     return None
 
 
@@ -862,11 +1054,12 @@ def get(stmts: list[Statement], uid: str) -> Statement | None:
 
 def parent_of(stmts: list[Statement], uid: str) -> Statement | None:
     for s in stmts:
-        if any(c.uid == uid for c in s.children):
-            return s
-        hit = parent_of(s.children, uid)
-        if hit:
-            return hit
+        for b in blocks(s):
+            if any(c.uid == uid for c in b):
+                return s
+            hit = parent_of(b, uid)
+            if hit:
+                return hit
     return None
 
 
@@ -880,7 +1073,8 @@ def remove(stmts: list[Statement], uid: str) -> Statement | None:
 
 def insert(stmts: list[Statement], stmt: Statement, target: str | None, where: str = 'after') -> bool:
     """Insert *stmt* relative to the statement *target* (None: at the end
-    of the top level)."""
+    of the top level). *where*: before, after, into (first child), end
+    (last child), else (first in an If's else branch), end-else."""
     if target is None:
         stmts.append(stmt)
         return True
@@ -888,14 +1082,21 @@ def insert(stmts: list[Statement], stmt: Statement, target: str | None, where: s
     if not hit:
         return False
     lst, i = hit
+    t = lst[i]
     if where == 'before':
         lst.insert(i, stmt)
     elif where == 'after':
         lst.insert(i + 1, stmt)
     elif where == 'into':
-        lst[i].children.insert(0, stmt)
+        t.children.insert(0, stmt)
     elif where == 'end':
-        lst[i].children.append(stmt)
+        t.children.append(stmt)
+    elif where in ('else', 'end-else') and isinstance(t, If):
+        t.has_else = True
+        if where == 'else':
+            t.else_children.insert(0, stmt)
+        else:
+            t.else_children.append(stmt)
     else:
         raise ValueError(where)
     return True
@@ -907,7 +1108,7 @@ def move(stmts: list[Statement], uid: str, target: str | None, where: str) -> bo
     if uid == target:
         return False
     s = get(stmts, uid)
-    if s is None or (target is not None and get(s.children, target) is not None):
+    if s is None or (target is not None and any(get(b, target) is not None for b in blocks(s))):
         return False
     remove(stmts, uid)
     if not insert(stmts, s, target, where):

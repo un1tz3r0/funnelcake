@@ -18,10 +18,10 @@ import gi
 gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 assert (Gtk.MAJOR_VERSION, Gtk.MINOR_VERSION) >= (4, 14), "GTK >= 4.14 required"
-assert (Adw.MAJOR_VERSION, Adw.MINOR_VERSION) >= (1, 6), "libadwaita >= 1.6 required"
+assert (Adw.MAJOR_VERSION, Adw.MINOR_VERSION) >= (1, 7), "libadwaita >= 1.7 required (Adw.WrapBox)"
 ''', check: false)
 if gi_check.returncode() != 0
-  error('PyGObject with GTK 4.14+ and libadwaita 1.6+ is required:\n' + gi_check.stderr())
+  error('PyGObject with GTK 4.14+ and libadwaita 1.7+ is required:\n' + gi_check.stderr())
 endif
 find_program('blueprint-compiler')
 

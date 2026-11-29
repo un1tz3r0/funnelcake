@@ -26,10 +26,11 @@ def _fmt(v) -> str:
 
 
 class FileDetails(Adw.Dialog):
-    def __init__(self, session, path: str, tags: list[str]):
+    def __init__(self, session, path: str, tags: list[str], set_by_rules: dict | None = None):
         super().__init__(title=path.rsplit('/', 1)[-1] or path, content_width=520, content_height=640)
         self.session, self.path = session, path
         self.tags = tags
+        self.set_by_rules = set_by_rules or {}  # key -> (value, rule uid, label)
         self.page = Adw.PreferencesPage()
         view = Adw.ToolbarView(content=self.page)
         view.add_top_bar(Adw.HeaderBar())
@@ -84,6 +85,16 @@ class FileDetails(Adw.Dialog):
             head.add(self._row(fi.label, key, '…' if v is None else '—' if v is P.MISSING else _fmt(v),
                                'stat / libmagic'))
         self._add(head)
+
+        if self.set_by_rules:
+            g = Adw.PreferencesGroup(title='Set by rules',
+                                     description='Values rules gave this file. Fields that can be written '
+                                                 'back are only written when you apply a plan.')
+            for key, (value, _uid, label) in sorted(self.set_by_rules.items()):
+                rec = records.get(key.partition('.')[0])
+                g.add(self._row(key, f'by “{label}”', _fmt(value), None,
+                                writable=bool(rec and rec.extractor and key.partition('.')[2] in rec.writable)))
+            self._add(g)
 
         infos = {f.key: f for f in X.all_fields()}
         for ns, rec in sorted(records.items()):

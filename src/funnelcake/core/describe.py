@@ -11,12 +11,15 @@ token is ``(kind, text)`` with kind one of:
     tag      a tag name
     sym      a symbol: → ＋ − ✕ ■
     field    a metadata field key (namespace.name)
+    fn       a function name
+    lit      a literal value in an expression
+    hole     an empty slot in an expression
     dim      secondary text
 """
 
 from __future__ import annotations
 
-from . import program as P
+from . import expr as E, program as P
 
 Token = tuple[str, str]
 
@@ -50,6 +53,44 @@ def _tags(tags, joiner) -> list[Token]:
     return out or [('dim', '(no tags)')]
 
 
+def expression(e: E.Expr, outer: bool = True) -> list[Token]:
+    if isinstance(e, E.Lit):
+        v = e.value
+        if isinstance(v, bool):
+            return [('lit', 'true' if v else 'false')]
+        return [('lit', f'“{v}”' if isinstance(v, str) else f'{v:g}' if isinstance(v, float) else str(v))]
+    if isinstance(e, E.Field):
+        return [('field', e.key)]
+    if isinstance(e, E.TagRef):
+        return [('word', 'tagged'), ('tag', e.tag)]
+    if isinstance(e, E.Hole):
+        return [('hole', '…')]
+    if isinstance(e, E.Call):
+        out: list[Token] = [('fn', e.fn), ('dim', '(')]
+        f = E.FUNCTIONS.get(e.fn)
+        n = max(len(e.args), len(f.params) if f else 0)
+        for i in range(n):
+            if i:
+                out.append(('dim', ','))
+            out += expression(e.args[i], True) if i < len(e.args) else [('hole', '…')]
+        return out + [('dim', ')')]
+    if isinstance(e, E.Op):
+        sym = E.OPS.get(e.op, ('', (), e.op))[2]
+        if e.op == 'not':
+            out = [('word', 'not')] + expression(e.args[0] if e.args else E.Hole(), False)
+        else:
+            a = e.args[0] if e.args else E.Hole()
+            b = e.args[1] if len(e.args) > 1 else E.Hole()
+            out = expression(a, False) + [('word' if e.op in ('and', 'or') else 'sym', sym)] + expression(b, False)
+        return out if outer else [('dim', '(')] + out + [('dim', ')')]
+    if isinstance(e, E.Template):
+        out = [('dim', '“')]
+        for part in e.parts:
+            out += [('pattern', part)] if isinstance(part, str) else expression(part, True)
+        return out + [('dim', '”')]
+    return [('dim', repr(e))]
+
+
 def condition(c: P.Condition) -> list[Token]:
     neg = [('word', 'not')] if c.negate else []
     if isinstance(c, P.NameMatch):
@@ -69,6 +110,8 @@ def condition(c: P.Condition) -> list[Token]:
         return neg + [('word', word), ('pattern', format_size(c.bytes))]
     if isinstance(c, P.Tagged):
         return neg + [('word', 'tagged')] + _tags(c.tags, 'and' if c.mode == 'all' else 'or')
+    if isinstance(c, P.ExprCondition):
+        return ([('word', 'not')] if c.negate else []) + [('word', 'where')] + expression(c.expr)
     if isinstance(c, P.FieldMatch):
         if c.op == 'exists':
             return [('word', 'without' if c.negate else 'with'), ('field', c.field)]
@@ -108,6 +151,9 @@ def action(a: P.Action) -> list[Token]:
         head = [('sym', '−')] + _tags(a.tags, ',')
     elif a.op == P.CLEAR:
         head = [('sym', '✕'), ('word', 'clear tags')]
+    elif a.op == P.SET:
+        head = [('sym', '≔'), ('field', a.field or 'var.?')] + [('word', 'to')] + \
+            expression(a.value or E.Hole())
     else:
         head = [('sym', '■'), ('word', 'stop')]
     return head + target(a)
@@ -136,6 +182,8 @@ def rule(r: P.Rule) -> list[Token]:
 def statement(s: P.Statement) -> list[Token]:
     if isinstance(s, P.Group):
         return [('word', 'Group')]
+    if isinstance(s, P.If):
+        return [('word', 'If')] + expression(s.cond)
     return rule(s)
 
 
@@ -150,6 +198,9 @@ def as_text(tokens: list[Token]) -> str:
             parts.append(f'/{text}/')
         elif kind == 'field':
             parts.append(f'[{text}]')
+        elif kind == 'fn':
+            parts.append(text)
         else:
             parts.append(text)
-    return ' '.join(parts).replace(' ,', ',').replace(' ;', ';').replace('( ', '(').replace(' )', ')')
+    text = ' '.join(parts).replace(' ,', ',').replace(' ;', ';').replace('( ', '(').replace(' )', ')')
+    return text.replace(' (', '(').replace('“ ', '“').replace(' ”', '”')

@@ -8,7 +8,9 @@ show nesting, coloured by the kind of block.
 
 Drag a row by its handle and drop it on another row: on the top part to
 place it before, the bottom part after, and the middle to make it a
-subrule. Dropping on the top half of a ``}`` row appends to that block.
+subrule. Dropping on the top half of a ``}`` row appends to that block;
+on an ``} else {`` row, the top half appends to the if-branch and the
+bottom half starts the else-branch.
 """
 
 from __future__ import annotations
@@ -19,15 +21,15 @@ from .core import describe as D, program as P
 from .tokens import markup
 
 INDENT = 18
-GUIDE_RGB = {'rule': (0.21, 0.52, 0.89), 'group': (0.57, 0.34, 0.74)}
+GUIDE_RGB = {'rule': (0.21, 0.52, 0.89), 'group': (0.57, 0.34, 0.74), 'if': (0.90, 0.57, 0.04)}
 
 
 def _kind(s: P.Statement) -> str:
-    return 'group' if isinstance(s, P.Group) else 'rule'
+    return 'group' if isinstance(s, P.Group) else 'if' if isinstance(s, P.If) else 'rule'
 
 
 def _has_block(s: P.Statement) -> bool:
-    return isinstance(s, P.Group) or bool(s.children)
+    return isinstance(s, (P.Group, P.If)) or bool(s.children)
 
 
 class _Guides(Gtk.DrawingArea):
@@ -54,7 +56,12 @@ class _Guides(Gtk.DrawingArea):
         if self.own:
             cr.set_source_rgba(*GUIDE_RGB[self.own], 0.9)
             x = len(self.ancestors) * INDENT + INDENT / 2
-            if self.closing:
+            if self.closing == 'else':
+                cr.move_to(x, 0)
+                cr.line_to(x, h)
+                cr.move_to(x, h / 2)
+                cr.line_to(x + INDENT / 2, h / 2)
+            elif self.closing:
                 cr.move_to(x, 0)
                 cr.line_to(x, h / 2)
                 cr.line_to(x + INDENT / 2, h / 2)
@@ -85,12 +92,15 @@ class StatementRow(Gtk.ListBoxRow):
         if closing:
             self.set_selectable(False)
             self.set_activatable(False)
-            label = Gtk.Label(label='}', xalign=0, hexpand=True, margin_top=2, margin_bottom=2)
+            label = Gtk.Label(label='} else {' if closing == 'else' else '}', xalign=0, hexpand=True,
+                              margin_top=2, margin_bottom=2)
             label.add_css_class('brace')
             box.append(label)
-            add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text='Add a Rule Here',
+            add = Gtk.Button(icon_name='list-add-symbolic',
+                             tooltip_text='Add a Rule to the Else Branch' if closing == 'else' else 'Add a Rule Here',
                              valign=Gtk.Align.CENTER, css_classes=['flat', 'circular', 'add-here'])
-            add.connect('clicked', lambda *_: rl.emit('add-requested', stmt.uid, 'end'))
+            add.connect('clicked', lambda *_: rl.emit('add-requested', stmt.uid,
+                                                      'else' if closing == 'else' else 'end'))
             box.append(add)
         else:
             check = Gtk.CheckButton(active=stmt.enabled, valign=Gtk.Align.CENTER,
@@ -101,15 +111,16 @@ class StatementRow(Gtk.ListBoxRow):
                            margin_top=6, margin_bottom=6, valign=Gtk.Align.CENTER)
             e = GLib.markup_escape_text
             brace = ' <span font_family="monospace" weight="bold" alpha="55%">{</span>'
-            if stmt.note or isinstance(stmt, P.Group):
+            if stmt.note or isinstance(stmt, P.Group):  # an If shows its note above the condition
                 title = Gtk.Label(use_markup=True, xalign=0, wrap=True)
                 title.set_markup(f'<b>{e(stmt.note or "Group")}</b>'
                                  + (brace if isinstance(stmt, P.Group) else ''))
                 text.append(title)
-            if isinstance(stmt, P.Rule):
+            if isinstance(stmt, (P.Rule, P.If)):
                 # Wrap between words only, so patterns stay in one piece.
                 self.sentence = Gtk.Label(use_markup=True, xalign=0, wrap=True, wrap_mode=0)
-                self.sentence.set_markup(markup(D.rule(stmt)) + (brace if stmt.children else ''))
+                tail = brace if _has_block(stmt) else ''
+                self.sentence.set_markup(markup(D.statement(stmt)) + tail)
                 text.append(self.sentence)
             box.append(text)
             self.count = Gtk.Label(valign=Gtk.Align.CENTER)
@@ -142,8 +153,11 @@ class StatementRow(Gtk.ListBoxRow):
 
     def drop_position(self, y: float) -> str:
         h = max(self.get_height(), 1)
+        if self.closing == 'else':
+            return 'end' if y < h / 2 else 'else'
         if self.closing:
-            return 'end' if y < h / 2 else 'after'
+            return 'end-else' if y < h / 2 and isinstance(self.stmt, P.If) and self.stmt.has_else \
+                else 'end' if y < h / 2 else 'after'
         if y < h * 0.3:
             return 'before'
         # The bottom of a leaf is "after"; of an opening row, "first inside".
@@ -155,8 +169,9 @@ class StatementRow(Gtk.ListBoxRow):
         for c in ('drop-before', 'drop-after', 'drop-into'):
             self.remove_css_class(c)
         if where:
-            self.add_css_class({'before': 'drop-before', 'after': 'drop-after',
-                                'into': 'drop-into', 'end': 'drop-before'}[where])
+            self.add_css_class({'before': 'drop-before', 'after': 'drop-after', 'into': 'drop-into',
+                                'end': 'drop-before', 'end-else': 'drop-before',
+                                'else': 'drop-after'}[where])
 
     def _on_motion(self, _t, _x, y):
         self._mark(self.drop_position(y))
@@ -169,13 +184,18 @@ class StatementRow(Gtk.ListBoxRow):
         return True
 
     def set_effect(self, eff: P.Effect | None, running: bool):
-        if self.closing or not isinstance(self.stmt, P.Rule):
+        if self.closing or isinstance(self.stmt, P.Group):
+            return
+        if isinstance(self.stmt, P.If):
+            self.count.set_text('' if eff is None else f'{len(eff.matched):,}' + ('…' if eff.pending else ''))
+            self.count.set_tooltip_text(None if eff is None else f'True for {len(eff.matched):,}')
             return
         if eff is None:
             self.count.set_text('' if running or not self.stmt.enabled else '–')
             self.count.set_tooltip_text(None)
             return
         n = len(eff.affected) if self.stmt.actions else len(eff.matched)
+        sets = sum(len(v) for v in eff.assigned.values())
         pend = '…' if eff.pending else ''
         self.count.set_text(f'{n:,}{pend}')
         tip = [f'Matched {len(eff.matched):,}']
@@ -183,6 +203,8 @@ class StatementRow(Gtk.ListBoxRow):
             tip.append(f'affected {len(eff.affected):,}')
         if eff.n_added or eff.n_removed:
             tip.append(f'tags +{eff.n_added:,} −{eff.n_removed:,}')
+        if sets:
+            tip.append(f'set {sets:,} values')
         if eff.pending:
             tip.append(f'{len(eff.pending):,} waiting for file details')
         self.count.set_tooltip_text(' · '.join(tip))
@@ -216,7 +238,8 @@ class RuleList(Gtk.ListBox):
         add = Gio.Menu()
         for label, action in (('Add Rule Below', 'win.stmt-add-below'),
                               ('Add Subrule', 'win.stmt-add-child'),
-                              ('Add Group Below', 'win.stmt-add-group-below')):
+                              ('Add Group Below', 'win.stmt-add-group-below'),
+                              ('Add If Below', 'win.stmt-add-if-below')):
             item = Gio.MenuItem.new(label, None)
             item.set_action_and_target_value(action, uid)
             add.append_item(item)
@@ -253,6 +276,9 @@ class RuleList(Gtk.ListBox):
                     self.append(row)
                     if _has_block(s):
                         add(s.children, ancestors + [_kind(s)])
+                        if isinstance(s, P.If) and s.has_else:
+                            self.append(StatementRow(self, s, ancestors, closing='else'))
+                            add(s.else_children, ancestors + [_kind(s)])
                         self.append(StatementRow(self, s, ancestors, closing=True))
 
             add(program, [])
