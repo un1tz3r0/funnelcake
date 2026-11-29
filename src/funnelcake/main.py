@@ -27,6 +27,8 @@ class FunnelcakeApplication(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        from .core import extractors
+        extractors.load_plugins()
         self.settings = Gio.Settings.new('io.github.un1tz3r0.Funnelcake')
         self.add_action(self.settings.create_action('developer-mode'))
 

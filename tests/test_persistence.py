@@ -18,6 +18,8 @@ def sample():
             P.Rule([P.PathMatch(r'/\.cache(/|$)', 'regex', False), P.SizeCompare('<', 1)],
                    [P.Action(P.CLEAR)], match='any', enabled=False),
         ], note='Settings "quoted" \\ note'),
+        P.Rule([P.FieldMatch('audio.date', '<', '2005'), P.FieldMatch('image.camera_make', negate=True)],
+               [P.Action(P.ADD, ('old-music',))], kinds='file'),
         P.Rule([P.AnyOf((P.MimeMatch('image/*'), P.SizeCompare('>=', 10 << 20)), negate=True)],
                [P.Action(P.ADD, ('small-nonimage',))], kinds='file'),
     ]

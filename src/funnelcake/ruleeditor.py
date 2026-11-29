@@ -12,9 +12,24 @@ import re
 
 from gi.repository import Adw, GLib, GObject, Gtk
 
-from .core import program as P
+from .core import extractors as X, program as P
 
-FIELDS = (('name', 'Name'), ('path', 'Path'), ('mime', 'Type'), ('tagged', 'Tags'), ('size', 'Size'))
+FIELDS = (('name', 'Name'), ('path', 'Path'), ('mime', 'Type'), ('tagged', 'Tags'), ('size', 'Size'),
+          ('field', 'Metadata'))
+# Tests offered per field type, as (op, label).
+FIELD_TESTS = {
+    'str': (('exists', 'is set'), ('==', 'is'), ('contains', 'contains'), ('startswith', 'starts with'),
+            ('endswith', 'ends with'), ('glob', 'matches glob'), ('regex', 'matches regex')),
+    'list': (('exists', 'is set'), ('==', 'includes'), ('contains', 'has one containing'),
+             ('glob', 'has one matching')),
+    'int': (('exists', 'is set'), ('==', '='), ('<', '<'), ('<=', '≤'), ('>', '>'), ('>=', '≥')),
+    'date': (('exists', 'is set'), ('<', 'before'), ('<=', 'on or before'), ('>', 'after'),
+             ('>=', 'on or after'), ('==', 'is exactly'), ('startswith', 'within')),
+    'bool': (('exists', 'is set'), ('==', 'is')),
+}
+FIELD_TESTS['float'] = FIELD_TESTS['int']
+VALUE_HINTS = {'date': 'e.g. 2015, 2015-06 or 2015-06-30', 'bool': 'true or false',
+               'int': 'a number', 'float': 'a number'}
 UNITS = (('B', 1), ('KB', 1 << 10), ('MB', 1 << 20), ('GB', 1 << 30), ('TB', 1 << 40))
 OPS = ((P.ADD, 'Add Tags'), (P.REMOVE, 'Remove Tags'), (P.CLEAR, 'Clear All Tags'), (P.STOP, 'Stop'))
 SCOPES = ((P.SELF, 'Itself'), (P.CONTENTS, 'Everything inside'), (P.BOTH, 'Itself and everything inside'))
@@ -62,12 +77,45 @@ def default_condition(field: str) -> P.Condition:
         'mime': lambda: P.MimeMatch('image/*'),
         'tagged': lambda: P.Tagged(()),
         'size': lambda: P.SizeCompare('>=', 1 << 20),
+        'field': lambda: P.FieldMatch('audio.artist'),
     }[field]()
 
 
 def field_of(c: P.Condition) -> str | None:
     return {P.NameMatch: 'name', P.PathMatch: 'path', P.MimeMatch: 'mime',
-            P.Tagged: 'tagged', P.SizeCompare: 'size'}.get(type(c))
+            P.Tagged: 'tagged', P.SizeCompare: 'size', P.FieldMatch: 'field'}.get(type(c))
+
+
+_catalog: list | None = None
+
+
+def field_catalog():
+    """Known fields for the picker: built-in file fields, then every
+    extractor's, plus any key a loaded ruleset uses that no plugin knows."""
+    global _catalog
+    if _catalog is None:
+        _catalog = X.all_fields(include_file=True)
+    return _catalog
+
+
+def field_info(key: str):
+    return next((f for f in field_catalog() if f.key == key), None)
+
+
+def _field_dropdown(selected: str, on_change) -> Gtk.DropDown:
+    infos = list(field_catalog())
+    if field_info(selected) is None:
+        ns, _, name = selected.partition('.')
+        infos.append(X.FieldInfo(selected, ns, name, 'str', f'{name} (no extractor installed)', False, ()))
+    labels = [f'{fi.namespace} · {fi.label}' + ('  ✎' if fi.writable else '') for fi in infos]
+    model = Gtk.StringList.new(labels)
+    dd = Gtk.DropDown(model=model, enable_search=True, hexpand=True, valign=Gtk.Align.CENTER,
+                      tooltip_text='Field (✎: can be written back to the file)')
+    dd.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, 'string'))
+    dd.set_search_match_mode(Gtk.StringFilterMatchMode.SUBSTRING)
+    dd.set_selected(next(i for i, fi in enumerate(infos) if fi.key == selected))
+    dd.connect('notify::selected', lambda d, _p: on_change(infos[d.get_selected()].key))
+    return dd
 
 
 class _Card(Gtk.Box):
@@ -125,6 +173,20 @@ class ConditionEditor(_Card):
         elif field == 'tagged':
             body.append(_entry(' '.join(cond.tags), 'Tags, separated by spaces or commas',
                                lambda t: self._set(tags=parse_tags(t))))
+        elif field == 'field':
+            fi = field_info(cond.field)
+            ftype = fi.type if fi else 'str'
+            tests = FIELD_TESTS.get(ftype, FIELD_TESTS['str'])
+            body.set_orientation(Gtk.Orientation.VERTICAL)
+            body.append(_field_dropdown(cond.field, lambda k: k != cond.field and replace(
+                P.FieldMatch(k, 'exists', '', cond.negate))))
+            line = Gtk.Box(spacing=6)
+            body.append(line)
+            op = cond.op if cond.op in dict(tests) else 'exists'
+            line.append(_dropdown(tests, op, self._set_field_op, 'Test'))
+            self.value = _entry(cond.value, VALUE_HINTS.get(ftype, 'value'), lambda t: self._set(value=t))
+            self.value.set_visible(op != 'exists')
+            line.append(self.value)
         elif field == 'size':
             unit, mult = next(((u, m) for u, m in reversed(UNITS) if cond.bytes % m == 0 and cond.bytes >= m),
                               UNITS[0])
@@ -155,7 +217,13 @@ class ConditionEditor(_Card):
                              lambda m: self._set(mode=m))
         if field == 'size':
             return _dropdown((('>=', 'at least'), ('<', 'less than')), c.op, lambda o: self._set(op=o))
+        if field == 'field':
+            return None  # the test sits after the field picker, in the body
         return None
+
+    def _set_field_op(self, op):
+        self.value.set_visible(op != 'exists')
+        self._set(op=op)
 
     def _set_unit(self, mult):
         self.unit = mult
@@ -168,19 +236,17 @@ class ConditionEditor(_Card):
         c = self.cond
         self.pending.update(changes)
         fields = dict(self.pending)
-        if 'pattern' in fields and 'syntax' in fields:
-            err = P.check_pattern(fields['syntax'], fields['pattern'])
-        elif 'pattern' in fields:
-            err = P.check_pattern('glob', fields['pattern'])
-        else:
+        try:
+            new = type(c)(**fields)
             err = None
+        except (ValueError, re.error) as e:
+            new, err = None, str(e)
         if hasattr(self, 'error'):
             self.error.set_visible(bool(err))
             self.error.set_text(err or '')
-        if err:
-            return
-        self.cond = type(c)(**fields)
-        self.put(self.cond)
+        if new is not None:
+            self.cond = new
+            self.put(new)
 
 
 class ActionEditor(_Card):

@@ -244,6 +244,133 @@ class SizeCompare(Condition):
         return size >= self.bytes if self.op == '>=' else size < self.bytes
 
 
+# The "file" namespace: fields derived from facts every path gets.
+FILE_FIELD_FACTS = {'name': (), 'extension': (), 'size': ('size',), 'modified': ('mtime_ns',),
+                    'mime': ('mime',), 'description': ('magic',)}
+META = 'meta:'
+MISSING = object()  # a known absence, as opposed to None = not known yet
+
+
+def field_needs(key: str) -> frozenset[str]:
+    ns, _, name = key.partition('.')
+    if ns == 'file':
+        return frozenset(FILE_FIELD_FACTS.get(name, ()))
+    return frozenset({META + ns})
+
+
+def read_field(key: str, path: str, ctx: 'Ctx'):
+    """The value of field *key* for *path*: a value, MISSING, or None if
+    the facts it depends on aren't known yet."""
+    ns, _, name = key.partition('.')
+    facts = ctx.facts
+    if ns == 'file':
+        base = path[path.rfind('/') + 1:]
+        if name == 'name':
+            return base
+        if name == 'extension':
+            dot = base.rfind('.')
+            return base[dot + 1:].lower() if dot > 0 else MISSING
+        is_dir = ctx.is_dir(path)
+        if name == 'size':
+            if is_dir:
+                return MISSING
+            v = facts.get(path, 'size')
+        elif name == 'modified':
+            v = facts.get(path, 'mtime_ns')
+            if v is not None:
+                from .builtin_extractors import mtime_text
+                return mtime_text(v)
+        elif name == 'mime':
+            v = 'inode/directory' if is_dir else facts.get(path, 'mime')
+        elif name == 'description':
+            v = 'directory' if is_dir else facts.get(path, 'magic')
+        else:
+            return MISSING
+        return v
+    rec = facts.get(path, META + ns)
+    if rec is None:
+        return MISSING if ctx.is_dir(path) else None
+    v = rec.values.get(name, MISSING) if rec.values else MISSING
+    return MISSING if v is None else v
+
+
+FIELD_OPS = ('exists', '==', 'contains', 'startswith', 'endswith', 'glob', 'regex',
+             '<', '<=', '>', '>=')
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class FieldMatch(Condition):
+    """Tests a metadata field (``audio.artist``, ``image.width``,
+    ``file.modified``, ...). Text compares case-insensitively; numbers
+    numerically; dates are ISO text, so ``< 2015`` means before 2015. A
+    list matches if any element does. A missing field fails every test
+    but ``exists`` (so negate ``exists`` to find files without it)."""
+
+    field: str
+    op: str = 'exists'
+    value: str = ''
+    negate: bool = False
+
+    def __post_init__(self):
+        if self.op not in FIELD_OPS:
+            raise ValueError(f'unknown field test {self.op!r}')
+        object.__setattr__(self, 'needs', field_needs(self.field))
+        rx = None
+        if self.op == 'glob':
+            rx = re.compile(glob_to_regex(self.value.casefold()))
+        elif self.op == 'regex':
+            rx = re.compile(self.value)
+        object.__setattr__(self, '_rx', rx)
+        object.__setattr__(self, '_fold', self.value.casefold())
+        object.__setattr__(self, '_num', _num(self.value))
+
+    def test(self, path, sub, ctx):
+        v = read_field(self.field, path, ctx)
+        if v is None:
+            return None
+        if v is MISSING:
+            return False
+        if self.op == 'exists':
+            return True
+        values = v if isinstance(v, (list, tuple)) else (v,)
+        return any(self._one(x) for x in values)
+
+    def _one(self, v) -> bool:
+        op = self.op
+        if op == 'regex':
+            return self._rx.search(str(v)) is not None
+        if isinstance(v, bool):
+            return op == '==' and self._fold in (('true', 'yes', '1') if v else ('false', 'no', '0'))
+        if isinstance(v, (int, float)) and op in ('==', '<', '<=', '>', '>='):
+            n = self._num
+            if n is None:
+                return False
+            return {'==': v == n, '<': v < n, '<=': v <= n, '>': v > n, '>=': v >= n}[op]
+        t = str(v).casefold()
+        f = self._fold
+        if op == '==':
+            return t == f
+        if op == 'contains':
+            return f in t
+        if op == 'startswith':
+            return t.startswith(f)
+        if op == 'endswith':
+            return t.endswith(f)
+        if op == 'glob':
+            return self._rx.fullmatch(t) is not None
+        # Text order. For ISO dates, a shorter value is a prefix: "2015" is
+        # the start of 2015, so "< 2015" is before it and ">= 2015" from it on.
+        return {'<': t < f, '<=': t <= f or t.startswith(f), '>': t > f and not t.startswith(f),
+                '>=': t >= f}[op]
+
+
 @dataclass(frozen=True)
 class Tagged(Condition):
     """Has any (or all) of *tags*, as applied by the statements above."""

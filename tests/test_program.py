@@ -200,6 +200,8 @@ def test_descriptions():
              kinds='file')
     assert D.as_text(D.rule(r)) == 'Files of type ‘image/*’ and not tagged #a or #b → ＋ #m; ■ stop'
     assert D.as_text(D.rule(Rule())) == 'Everything → no action yet'
+    r = Rule([P.FieldMatch('audio.date', '<', '2005'), P.FieldMatch('image.taken', negate=True)], [add('x')])
+    assert D.as_text(D.rule(r)) == "Anything whose [audio.date] < ‘2005’ and without [image.taken] → ＋ #x"
 
 
 def test_default_program_runs():

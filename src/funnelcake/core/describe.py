@@ -10,6 +10,7 @@ token is ``(kind, text)`` with kind one of:
     regex    a regular expression
     tag      a tag name
     sym      a symbol: → ＋ − ✕ ■
+    field    a metadata field key (namespace.name)
     dim      secondary text
 """
 
@@ -22,6 +23,14 @@ Token = tuple[str, str]
 SUBJECT = {'any': 'Anything', 'file': 'Files', 'dir': 'Folders'}
 SUBJECT_ALL = {'any': 'Everything', 'file': 'All files', 'dir': 'All folders'}
 SCOPE_WORDS = {P.SELF: 'itself', P.CONTENTS: 'everything inside', P.BOTH: 'itself and everything inside'}
+
+
+FIELD_OP_WORDS = {'==': 'is', 'contains': 'contains', 'startswith': 'starts with',
+                  'endswith': 'ends with', 'glob': 'matches', 'regex': 'matches', '<': '<',
+                  '<=': '≤', '>': '>', '>=': '≥'}
+FIELD_OP_WORDS_NEG = {'==': 'equal', 'contains': 'contain', 'startswith': 'start with',
+                      'endswith': 'end with', 'glob': 'match', 'regex': 'match', '<': 'compare <',
+                      '<=': 'compare ≤', '>': 'compare >', '>=': 'compare ≥'}
 
 
 def format_size(n: int) -> str:
@@ -60,6 +69,13 @@ def condition(c: P.Condition) -> list[Token]:
         return neg + [('word', word), ('pattern', format_size(c.bytes))]
     if isinstance(c, P.Tagged):
         return neg + [('word', 'tagged')] + _tags(c.tags, 'and' if c.mode == 'all' else 'or')
+    if isinstance(c, P.FieldMatch):
+        if c.op == 'exists':
+            return [('word', 'without' if c.negate else 'with'), ('field', c.field)]
+        words = FIELD_OP_WORDS.get(c.op, c.op)
+        val = ('regex', c.value) if c.op == 'regex' else ('pattern', c.value)
+        return [('word', 'whose'), ('field', c.field)] + ([('word', 'does not')] if c.negate else []) + \
+            [('word', words if not c.negate else FIELD_OP_WORDS_NEG.get(c.op, words)), val]
     if isinstance(c, P.KindIs):
         return neg + [('word', 'a folder' if c.kind == 'dir' else 'a file')]
     if isinstance(c, (P.AllOf, P.AnyOf)):
@@ -132,6 +148,8 @@ def as_text(tokens: list[Token]) -> str:
             parts.append(f'‘{text}’')
         elif kind == 'regex':
             parts.append(f'/{text}/')
+        elif kind == 'field':
+            parts.append(f'[{text}]')
         else:
             parts.append(text)
     return ' '.join(parts).replace(' ,', ',').replace(' ;', ';').replace('( ', '(').replace(' )', ')')

@@ -20,6 +20,7 @@ PHASE_RGB = {
     'stat': (0.21, 0.52, 0.89),    # blue
     'detect': (0.90, 0.57, 0.04),  # orange
     'hash': (0.57, 0.34, 0.74),    # purple
+    'extract': (0.18, 0.66, 0.42),  # green
 }
 
 

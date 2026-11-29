@@ -14,15 +14,18 @@ archivable form, written on save or export and imported on open::
         "by_content": { "<hash>:<size>": ["/mnt/old/home/a/x.pdf", ...] }
       },
       "mdcache": {
-        "by_content": { "<hash>:<size>": {"mime": "...", "magic": "...", "fields": {...}} },
-        "by_path":    { "/mnt/old": { "/home/a/y": {"mime": "...", "magic": "..."} } }
+        "by_content": { "<hash>:<size>": {"mime": "...", "magic": "..."} },
+        "by_path":    { "/mnt/old": { "/home/a/y": {"mime": "...", "magic": "...",
+                          "fields": {"audio": {"extractor": "mutagen", "version": 1,
+                                               "values": {...}, ...}}} } }
       },
       "outputs": { "documents": {"/mnt/old": ["/home/a/x.pdf", ...]} }
     }
 
 Content keys are ``hash:size``. Metadata for hashed files lives under
 ``mdcache.by_content``, so it is shared by identical copies. Metadata for
-files not hashed yet lives under ``by_path``. Caches and outputs are optional.
+files not hashed yet, and extracted fields (which belong to a path, since
+they are validated by its size and mtime), live under ``by_path``. Caches and outputs are optional.
 """
 
 from __future__ import annotations
@@ -69,9 +72,9 @@ def build(rs: RS.Ruleset, roots: dict[str, str], *, caches=True,
             elif mime:
                 rp_md[relpath] = {'mime': mime, 'magic': magic}
         if caches:
-            for h, size, extractor, version, data in conn.execute('SELECT * FROM metadata'):
-                md_content.setdefault(f'{h}:{size}', {}).setdefault('fields', {})[extractor] = {
-                    'version': version, **json.loads(data)}
+            for relpath, ns, extractor, version, data in conn.execute('SELECT * FROM extracted'):
+                rp_md.setdefault(relpath, {}).setdefault('fields', {})[ns] = {
+                    'extractor': extractor, 'version': version, **json.loads(data)}
         conn.close()
         doc['roots'].append({'path': root, 'entries': n, 'saved_at': now})
     if caches:
@@ -118,13 +121,12 @@ def import_root(doc: dict, root: str, db: str | Path) -> int:
     cur = conn.executemany(
         f'INSERT OR IGNORE INTO files (relpath, {", ".join(FACTS)}) VALUES (?,?,?,?,?,?,?)', rows)
     n = cur.rowcount
-    for ck, md in md_content.items():
-        h, size = ck.rsplit(':', 1)
-        for extractor, fields in md.get('fields', {}).items():
-            fields = dict(fields)
-            version = fields.pop('version', 1)
-            conn.execute('INSERT OR IGNORE INTO metadata VALUES (?,?,?,?,?)',
-                         (h, int(size), extractor, version, json.dumps(fields)))
+    for relpath, md in md_path.items():
+        for ns, rec in md.get('fields', {}).items():
+            rec = dict(rec)
+            extractor, version = rec.pop('extractor', None), rec.pop('version', 0)
+            conn.execute('INSERT OR IGNORE INTO extracted VALUES (?,?,?,?,?)',
+                         (relpath, ns, extractor, version, json.dumps(rec, ensure_ascii=False)))
     conn.commit()
     conn.close()
     return n

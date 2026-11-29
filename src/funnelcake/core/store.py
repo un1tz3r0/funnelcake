@@ -6,6 +6,11 @@ SQLite is the durable working store, updated incrementally by a writer
 thread. Portable ``.fileset.xz.json`` snapshots are made from it by
 :mod:`funnelcake.core.fileset`.
 
+Extracted metadata (see :mod:`funnelcake.core.extractors`) is kept per
+path and namespace as facts named ``meta:NAMESPACE``, with the extractor
+and version that produced it, so changing a plugin invalidates exactly its
+own results.
+
 Concurrency: workers never touch the table. They ``submit`` results to an
 inbox, and the evaluation thread calls ``drain`` while holding the
 evaluator's lock, so matchers always see a consistent table. Cached rows
@@ -39,14 +44,22 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS files_hash ON files(hash, size);
 CREATE INDEX IF NOT EXISTS files_mime ON files(mime);
--- Extractor output, keyed by content so identical copies share it.
-CREATE TABLE IF NOT EXISTS metadata (
-    hash TEXT NOT NULL, size INTEGER NOT NULL,
-    extractor TEXT NOT NULL, version INTEGER NOT NULL,
-    data TEXT NOT NULL,
-    PRIMARY KEY (hash, size, extractor)
+-- Extractor output per path and namespace. extractor is NULL when none
+-- applies; version is then the namespace's signature (extractors.ns_signature).
+CREATE TABLE IF NOT EXISTS extracted (
+    relpath   TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    extractor TEXT,
+    version   INTEGER NOT NULL,
+    data      TEXT NOT NULL,
+    PRIMARY KEY (relpath, namespace)
 );
 """
+
+META = 'meta:'
+
+
+
 
 
 class FactStore:
@@ -54,6 +67,7 @@ class FactStore:
         self.db_path = str(db_path)
         self.root = root.rstrip('/')
         self.rows: dict[str, list] = {}
+        self.meta: dict[str, dict[str, object]] = {}  # relpath -> namespace -> Extracted
         self._inbox: collections.deque = collections.deque()
         self._outbox: collections.deque = collections.deque()
         self._wake = threading.Event()
@@ -65,6 +79,7 @@ class FactStore:
         conn.commit()
         for relpath, *vals in conn.execute(f'SELECT relpath, {", ".join(FACTS)} FROM files'):
             self.rows[relpath] = vals
+        self._load_meta(conn)
         conn.close()
         self.writes = 0
         self._writer = threading.Thread(target=self._write_loop, name='fc-writer', daemon=True)
@@ -73,8 +88,33 @@ class FactStore:
     # -- reading (Facts protocol) ------------------------------------------
 
     def get(self, relpath: str, fact: str):
+        if fact.startswith(META):
+            m = self.meta.get(relpath)
+            return None if m is None else m.get(fact[len(META):])
         row = self.rows.get(relpath)
         return None if row is None else row[_IDX[fact]]
+
+    def _load_meta(self, conn):
+        from . import extractors as X
+        # Rows from older extractor versions are skipped here; they are
+        # overwritten when the file is extracted again.
+        valid: dict[str, int] = {}
+        sigs: dict[str, int] = {}
+        for relpath, ns, ext, version, data in conn.execute('SELECT * FROM extracted'):
+            if ext is None:
+                if ns not in sigs:
+                    sigs[ns] = X.ns_signature(ns)
+                ok = version == sigs[ns]
+            else:
+                if ext not in valid:
+                    valid[ext] = X.current_version(ext)
+                ok = valid[ext] in (None, version)  # keep results of uninstalled plugins
+            if ok:
+                try:
+                    rec = X.Extracted.from_json(ns, ext, version, data)
+                except ValueError:
+                    continue
+                self.meta.setdefault(relpath, {})[ns] = rec
 
     def abspath(self, relpath: str) -> str:
         return self.root + relpath
@@ -105,8 +145,19 @@ class FactStore:
                     if row[_IDX[f]] is not None:
                         row[_IDX[f]] = None
                         changed.add(f)
+                old = self.meta.pop(relpath, None)
+                if old:
+                    changed.update(META + ns for ns in old)
+                    self._outbox.append((relpath, None))  # drop its extracted rows
             for f, v in updates.items():
                 if f.startswith('_'):
+                    continue
+                if f.startswith(META):
+                    m = self.meta.setdefault(relpath, {})
+                    if m.get(f[len(META):]) != v:
+                        m[f[len(META):]] = v
+                        changed.add(f)
+                        self._outbox.append((relpath, v))
                     continue
                 i = _IDX[f]
                 if row[i] != v:
@@ -129,17 +180,25 @@ class FactStore:
         conn.execute('PRAGMA synchronous=NORMAL')
         sql = (f'INSERT OR REPLACE INTO files (relpath, {", ".join(FACTS)}) '
                f'VALUES ({", ".join("?" * (len(FACTS) + 1))})')
+        meta_sql = 'INSERT OR REPLACE INTO extracted VALUES (?, ?, ?, ?, ?)'
         while not self._closed or self._outbox:
             self._wake.wait(0.5)
             self._wake.clear()
-            batch = []
-            while self._outbox and len(batch) < 5000:
+            batch, meta, drop = [], [], []
+            while self._outbox and len(batch) + len(meta) < 5000:
                 relpath, row = self._outbox.popleft()
-                batch.append((relpath, *row))
-            if batch:
+                if row is None:
+                    drop.append((relpath,))
+                elif isinstance(row, tuple):
+                    batch.append((relpath, *row))
+                else:  # Extracted
+                    meta.append((relpath, row.namespace, row.extractor, row.version, row.to_json()))
+            if batch or meta or drop:
+                conn.executemany('DELETE FROM extracted WHERE relpath = ?', drop)
                 conn.executemany(sql, batch)
+                conn.executemany(meta_sql, meta)
                 conn.commit()
-                self.writes += len(batch)
+                self.writes += len(batch) + len(meta)
             time.sleep(0.05)
         conn.close()
 

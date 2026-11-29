@@ -27,7 +27,10 @@ On disk a ruleset is a versioned document. Statements nest through
 Conditions are one-key tables plus options: ``{name = P}`` and
 ``{path = P}`` (with ``syntax = "regex"``, ``anchored = false``),
 ``{mime = P}``, ``{tagged = [T, ...], mode = "all"}``,
-``{size_at_least = N}``, ``{size_below = N}``, ``{all = [C, ...]}``,
+``{size_at_least = N}``, ``{size_below = N}``,
+``{field = "audio.artist", op = "contains", value = "x"}`` (ops: exists,
+==, contains, startswith, endswith, glob, regex, <, <=, >, >=),
+``{all = [C, ...]}``,
 ``{any = [C, ...]}``; any of them may say ``negate = true``. Actions are
 ``{add = [T, ...]}``, ``{remove = [T, ...]}``, ``{clear = true}`` or
 ``{stop = true}``, with optional ``target`` (default ".") and ``scope``
@@ -76,6 +79,11 @@ def cond_to_data(c: P.Condition) -> dict:
             d['mode'] = c.mode
     elif isinstance(c, P.KindIs):
         d = {'kind': c.kind}
+    elif isinstance(c, P.FieldMatch):
+        d = {'field': c.field}
+        if c.op != 'exists':
+            d['op'] = c.op
+            d['value'] = c.value
     elif isinstance(c, (P.AllOf, P.AnyOf)):
         d = {'all' if isinstance(c, P.AllOf) else 'any': [cond_to_data(x) for x in c.parts]}
     else:
@@ -85,7 +93,8 @@ def cond_to_data(c: P.Condition) -> dict:
     return d
 
 
-_COND_KEYS = ('name', 'path', 'mime', 'size_at_least', 'size_below', 'tagged', 'kind', 'all', 'any')
+_COND_KEYS = ('name', 'path', 'mime', 'size_at_least', 'size_below', 'tagged', 'kind', 'field',
+              'all', 'any')
 
 
 def cond_from_data(d: dict) -> P.Condition:
@@ -109,6 +118,8 @@ def cond_from_data(d: dict) -> P.Condition:
         return P.Tagged(tuple(_str_list(v)), d.get('mode', 'any'), neg)
     if k == 'kind':
         return P.KindIs(str(v), neg)
+    if k == 'field':
+        return P.FieldMatch(str(v), str(d.get('op', 'exists')), str(d.get('value', '')), neg)
     parts = tuple(cond_from_data(x) for x in v)
     return (P.AllOf if k == 'all' else P.AnyOf)(parts, neg)
 

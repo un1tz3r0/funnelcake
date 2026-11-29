@@ -16,8 +16,9 @@ from pathlib import Path
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
-from .core import describe as D, examples, fileset, program as P, ruleset as RS
+from .core import describe as D, examples, extractors as X, fileset, program as P, ruleset as RS
 from .core.session import Session, store_path_for
+from .filedetails import FileDetails
 from .monitor import MonitorWindow
 from .ruleeditor import RuleEditor  # noqa: F401 - registers the template type
 from .rulelist import RuleList  # noqa: F401 - registers the template type
@@ -136,6 +137,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         self._undo_id = 0
 
         self.files_list.set_factory(self._file_factory())
+        self.files_list.connect('activate', self._on_file_activated)
         self.baseline_dropdown.set_model(Gtk.StringList.new(['Since saved', 'Since last edit']))
         self.baseline_dropdown.connect('notify::selected', lambda *_: self._evaluate())
         self.show_dropdown.set_model(Gtk.StringList.new(['All', 'Added', 'Removed']))
@@ -189,6 +191,8 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
 
         self._update_title()
         self._refresh_tag_bar()
+        for where, why in X.load_errors():
+            self.toast(f'Plugin failed to load: {where}: {why}')
         GLib.timeout_add(FACT_POLL_MS, self._poll_facts)
         self.connect('close-request', self._on_close_request)
 
@@ -570,6 +574,14 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         f.connect('setup', setup)
         f.connect('bind', bind)
         return f
+
+    def _on_file_activated(self, view, position):
+        if self.session is None:
+            return
+        item = view.get_model().get_item(position)
+        if item is not None:
+            path = item.get_string()
+            FileDetails(self.session, path, self.path_tags.get(path, [])).present(self)
 
     def _shown_paths(self) -> list[str]:
         return sorted(self._shown.paths) if self._shown else []

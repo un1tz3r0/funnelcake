@@ -6,6 +6,9 @@ Jobs are (priority, path, wanted facts). Lower priority numbers run first:
 * ``INTERACTIVE``: facts the current rules are waiting on (pending paths)
 * ``SWEEP``: the stat pass that verifies every cached row after a scan
 
+Facts named ``meta:NAMESPACE`` run that namespace's extractors (after
+detecting the mime type, which picks the extractor).
+
 A job always starts with ``lstat``, which is cheap and needed to know
 whether cached derived facts (mime, hash) are still valid. It then computes
 only the wanted facts that are missing. Results go to
@@ -28,13 +31,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from . import detect, hashing
-from .store import FactStore
+from . import detect, extractors, hashing
+from .store import META, FactStore
 
 INTERACTIVE = 0
 SWEEP = 9
 
-PHASES = ('stat', 'detect', 'hash')
+PHASES = ('stat', 'detect', 'hash', 'extract')
 #: Facts each phase produces.
 PRODUCES = {'stat': {'size', 'mtime_ns', 'kind'}, 'detect': {'mime', 'magic'}, 'hash': {'hash'}}
 PHASE_FOR = {f: p for p, fs in PRODUCES.items() for f in fs}
@@ -205,6 +208,9 @@ class Scheduler:
         def cached(f):
             return not stale and self.store.get(relpath, f) is not None
 
+        meta = [f[len(META):] for f in want if f.startswith(META)]
+        if meta and kind == 'file' and not cached('mime'):
+            want = want | {'mime'}
         if 'mime' in want or 'magic' in want:
             if kind != 'file':
                 updates.update(mime=f'inode/{"directory" if kind == "dir" else "symlink" if kind == "link" else "x-other"}',
@@ -226,5 +232,21 @@ class Scheduler:
             except OSError:
                 self._end(idx, 'hash', t0, ok=False)
             done.add('hash')
+
+        for ns in meta:
+            if not stale and self.store.get(relpath, META + ns) is not None:
+                continue
+            if kind != 'file':
+                updates[META + ns] = extractors.not_applicable(ns)
+                continue
+            mime = updates.get('mime') or self.store.get(relpath, 'mime')
+            t0 = self._phase(idx, ws, 'extract', relpath)
+            if mime is None:
+                rec = extractors.not_applicable(ns, 'type unknown')
+            else:
+                rec = extractors.extract(ns, path, mime)
+            self._end(idx, 'extract', t0, ok=rec.error is None, nbytes=st.st_size if rec.extractor else 0)
+            updates[META + ns] = rec
+        done.update(f for f in want if f.startswith(META))
 
         self.store.submit(relpath, updates)

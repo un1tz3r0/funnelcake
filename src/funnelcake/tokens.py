@@ -36,6 +36,10 @@ def markup(tokens) -> str:
             out.append(f'<tt><span background="#808080" bgalpha="22%"> {e(text)} </span></tt>')
         elif kind == 'regex':
             out.append(f'<tt><span background="#808080" bgalpha="22%"> /{e(text)}/ </span></tt>')
+        elif kind == 'field':
+            ns, _, name = text.partition('.')
+            out.append(f'<span foreground="#9141ac" weight="bold">{e(ns)}</span>'
+                       f'<span alpha="60%">.</span><span weight="bold">{e(name)}</span>')
         elif kind == 'sym':
             color = SYM_COLORS.get(text)
             out.append(f'<span foreground="{color}" weight="bold">{e(text)}</span>' if color

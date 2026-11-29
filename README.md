@@ -68,6 +68,60 @@ a rule opens it in the side panel and lists the files it affected (or
 matched); with nothing selected, the results show one tab per tag plus
 *Untagged*. Ctrl+Z undoes; Delete removes the selected rule.
 
+### Metadata fields
+
+A **Metadata** condition tests a field such as `audio.artist`,
+`image.taken`, `video.duration` or `file.modified`: is set, is, contains,
+starts/ends with, glob or regex for text; `<`, `≥`, … for numbers; before,
+after or within for dates (`2015`, `2015-06`, `2015-06-30`). Fields come from
+extractors, which run in the background only for files a rule is waiting
+on, and are cached per file until it changes:
+
+| Namespace | Extractor | Fields include |
+|-----------|-----------|----------------|
+| `file`    | stat, libmagic | name, extension, size, modified, mime, description |
+| `image`   | Pillow, then ImageMagick `identify` | width, height, format, taken, camera make/model, has GPS |
+| `audio`   | mutagen | title, artist, album, album artist, genre, date, track, disc, duration, bitrate |
+| `video`   | ffprobe | duration, width, height, codecs, frame rate, container, created |
+| `text`    | built in | lines, words, encoding |
+
+Double-click a file in the results to see all its fields, which extractor
+produced each one, and whether it could be written back to the file (✎), or
+why not (read-only file or mount). Writing fields back will come with the
+plan-and-apply step: nothing is ever written while you edit rules.
+
+### Extractor plugins
+
+Add file formats by dropping a `.py` file into
+`~/.local/share/funnelcake/plugins/`, or by shipping a package with an entry
+point in the `funnelcake.extractors` group:
+
+```python
+from funnelcake.core.extractors import Extractor, Field
+
+class Ebooks(Extractor):
+    name = 'epub-meta'               # shown as the provenance of its values
+    namespace = 'book'               # rules use book.title, book.author
+    version = 1                      # bump to invalidate cached results
+    mime_types = ('application/epub+zip',)
+    fields = {'title': Field('str', 'Title', writable=True),
+              'author': Field('str', 'Author', writable=True)}
+
+    def extract(self, path):         # runs in worker threads
+        return {'title': ..., 'author': ...}
+
+    def write(self, path, changes):  # optional: enables write-back
+        ...
+
+EXTRACTORS = [Ebooks]                # for plugin files
+```
+
+Several extractors can serve one namespace; they are tried in `priority`
+order and the first that succeeds wins. See
+`src/funnelcake/core/extractors.py` for the full API, including
+`can_write` (permission checks) and helpers for running command-line
+tools. Plugins that fail to load are reported when the app starts.
+
 Rulesets saved by earlier versions (`+set`/`-set` text rules) are converted
 when opened.
 
@@ -75,7 +129,9 @@ when opened.
 
 Runtime: Python ≥ 3.11, PyGObject, GTK ≥ 4.14, libadwaita ≥ 1.6, plocate,
 libmagic (`libmagic1`, called through ctypes, so no Python binding is needed).
-Optional: PyYAML for `.ruleset.yaml`.
+Optional: PyYAML for `.ruleset.yaml`; for metadata, Pillow (`python3-pil`), mutagen
+(`python3-mutagen`), ImageMagick and ffmpeg (`ffprobe`). Missing ones just
+mean fewer fields.
 Build: meson, ninja, blueprint-compiler.
 
 ```sh
@@ -97,8 +153,8 @@ Its **Scan with Funnelcake** button opens a mounted backup here.
 ## Layout
 
 ```
-src/funnelcake/core/   GTK-free engine: program (rules + evaluator), describe, ruleset, examples, fileset, locate, store, scheduler, session, detect, hashing, handlers
-src/funnelcake/        Adw.Application, main window, rule list, rule editor, worker monitor
+src/funnelcake/core/   GTK-free engine: program (rules + evaluator), describe, ruleset, examples, extractors (+ builtin_extractors), fileset, locate, store, scheduler, session, detect, hashing
+src/funnelcake/        Adw.Application, main window, rule list, rule editor, file details, worker monitor
 src/ui/*.blp           Blueprint UI, compiled into a GResource
 data/                  desktop files, metainfo, GSettings schema, D-Bus service, icon
 tests/                 pytest for the core
@@ -106,12 +162,15 @@ tests/                 pytest for the core
 
 ## Roadmap
 
-- **Metadata and expressions:** extractors (`file`, `identify`, audio
-  tags) cached per file; rules that test and set properties; `if`/`else`
-  and variables; an expression editor that offers only valid tokens
-- **Path actions:** move, copy and rename-by-template, always as a
-  previewed plan you apply explicitly; path functions (common subpath,
-  relative path)
+- **Expressions:** values computed from fields, functions and operators in
+  an inline-chip editor that offers only valid tokens; `if`/`else`,
+  variables and set-field actions
+- **Inheritance:** tags and fields passed down into folders or up to them,
+  with depth or condition limits, resolved when read; an Explain view that
+  shows which rules and files each value came from
+- **Plan and apply:** metadata write-back and move, copy and
+  rename-by-template, always as a previewed plan you apply explicitly; path
+  functions (common subpath, relative path)
 - **Later:** user-defined functions, plugins (git status, make targets,
   newer-than), looking inside archives
 - Duplicate finder by content hash; multiple roots per session; CLI
