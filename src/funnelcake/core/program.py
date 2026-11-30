@@ -123,28 +123,290 @@ def check_pattern(syntax: str, pattern: str) -> str | None:
 # Conditions
 
 
+class _TagView:
+    """Maps a tag to the paths that have it, own or inherited."""
+
+    __slots__ = ('ctx',)
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def get(self, tag, default=None):
+        return self.ctx.tagset(tag)
+
+
+_FAR = 1 << 30
+
+
 class Ctx:
     """What conditions may ask about a path besides its facts: whether it
     is a folder, and (during an evaluation) the tags and fields statements
-    above have set."""
+    above have set, own or inherited.
 
-    def __init__(self, dirs: frozenset[str], facts: Facts):
+    Inheritance is resolved when a value is read, like CSS: an action with
+    an :class:`Inherit` spec registers each target as a *source* of its tag
+    or field, and a read on another path looks for sources that reach it.
+    Keys are field keys, or ``#tag`` for tags."""
+
+    def __init__(self, dirs: frozenset[str], facts: Facts, tree: 'Evaluator | None' = None):
         self.dirs = dirs
         self.facts = facts
+        self.tree = tree
         self.tags: dict[str, set[str]] = {}
+        #: tag -> path -> (statement uid, label) of the rule that last added it
+        self.tag_by: dict[str, dict[str, tuple]] = {}
         #: field key -> path -> (value, statement uid, label)
         self.assigned: dict[str, dict[str, tuple]] = {}
-        self.labels: dict[str, str] = {}
+        #: key -> origin path -> Source
+        self.sources: dict[str, dict[str, Source]] = {}
+        #: key -> path -> seq: removed there, so sources older than seq don't reach it
+        self.masks: dict[str, dict[str, int]] = {}
+        #: path -> seq: stopped there, so newer sources don't reach it
+        self.stopped_at: dict[str, int] = {}
+        self.seq = 0
+        self.gen: dict[str, int] = {}
+        self._reach: dict[str, tuple] = {}
+        self._tagsets: dict[str, tuple] = {}
+        self._building: set[str] = set()
+        #: facts needed -> paths, for reads that came back pending
+        self.wants: dict[frozenset[str], set[str]] = {}
+        self.view = _TagView(self)
 
-    def env(self, path: str) -> 'E.Env':
-        return E.Env(path, self.tags, lambda k, p: _expr_field(k, p, self),
-                     lambda k, p: provenance(k, p, self))
+    def env(self, path: str, vars: dict | None = None) -> 'E.Env':
+        return E.Env(path, self.view, lambda k, p: _expr_field(k, p, self),
+                     lambda k, p: provenance(k, p, self), lambda k, p: origin(k, p, self), vars)
 
     def is_dir(self, path: str) -> bool:
-        if path in self.dirs:
+        if path in self.dirs or path == '':
             return True
         # Leaves are files unless a stat says otherwise (empty folders).
         return self.facts.get(path, 'kind') == 'dir'
+
+    def known(self, path: str) -> bool:
+        return self.tree is None or path in self.tree.universe or path == ''
+
+    # -- changes -----------------------------------------------------------
+
+    def bump(self, key: str):
+        self.gen[key] = self.gen.get(key, 0) + 1
+
+    def next_seq(self) -> int:
+        self.seq += 1
+        return self.seq
+
+    def add_source(self, key: str, origin: str, spec: 'Inherit', uid: str, seq: int):
+        self.sources.setdefault(key, {})[origin] = Source(origin, spec, uid, seq)
+        self.bump(key)
+
+    def mask(self, key: str, paths, seq: int):
+        """Paths lose *key*: inherited copies from older sources stop
+        reaching them (newer sources still do)."""
+        if key in self.sources:
+            m = self.masks.setdefault(key, {})
+            for q in paths:
+                m[q] = seq
+            self.bump(key)
+
+    def stop(self, paths, seq: int):
+        for q in paths:
+            self.stopped_at.setdefault(q, seq)
+        self.bump('!stop')
+
+    # -- tags ----------------------------------------------------------------
+
+    def tagset(self, tag: str):
+        """Paths with *tag*, own or inherited."""
+        own = self.tags.get(tag) or set()
+        key = '#' + tag
+        if key not in self.sources or key in self._building:
+            return own
+        stamp = self._stamp(key)
+        hit = self._tagsets.get(tag)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        down, up, _by = self._maps(key)
+        out = frozenset(own | down.keys() | up.keys())
+        self._tagsets[tag] = (stamp, out)
+        return out
+
+    def all_tags(self) -> set[str]:
+        return {t for t, v in self.tags.items() if v} | {k[1:] for k in self.sources if k.startswith('#')}
+
+    # -- inheritance -----------------------------------------------------------
+
+    def _deps(self, key: str, seen: set[str]):
+        if key in seen:
+            return
+        seen.add(key)
+        for src in self.sources.get(key, {}).values():
+            c = src.spec.cond
+            if c is not None:
+                for t in E.tags_used(c):
+                    self._deps('#' + t, seen)
+                for k in E.fields_used(c):
+                    self._deps(k, seen)
+
+    def _stamp(self, key: str) -> tuple:
+        seen: set[str] = set()
+        self._deps(key, seen)
+        seen.add('!stop')
+        return tuple(sorted((k, self.gen.get(k, 0)) for k in seen))
+
+    def _alive(self, key: str, origin: str) -> bool:
+        if key.startswith('#'):
+            own = self.tags.get(key[1:])
+            return bool(own) and origin in own
+        hit = self.assigned.get(key)
+        return bool(hit) and origin in hit
+
+    def _maps(self, key: str):
+        """(down, up, by_origin) for *key*: down maps a path to its nearest
+        (dist, seq, origin) from above; up maps a path to every
+        (dist, seq, origin) from below; by_origin maps each origin to the
+        paths it reaches."""
+        stamp = self._stamp(key)
+        hit = self._reach.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        down: dict[str, tuple] = {}
+        up: dict[str, list] = {}
+        by: dict[str, set[str]] = {}
+        masks = self.masks.get(key, {})
+        stopped = self.stopped_at
+        self._building.add(key)
+        try:
+            for src in sorted(self.sources.get(key, {}).values(), key=lambda s: s.seq):
+                if not self._alive(key, src.origin):
+                    continue
+                reached = by.setdefault(src.origin, set())
+                for q, direction, dist in self._spread(src):
+                    m = masks.get(q)
+                    if m is not None and src.seq <= m:
+                        continue
+                    st = stopped.get(q)
+                    if st is not None and src.seq > st:
+                        continue
+                    reached.add(q)
+                    if direction == 'down':
+                        cur = down.get(q)
+                        if cur is None or dist < cur[0] or (dist == cur[0] and src.seq > cur[1]):
+                            down[q] = (dist, src.seq, src.origin)
+                    else:
+                        up.setdefault(q, []).append((dist, src.seq, src.origin))
+        finally:
+            self._building.discard(key)
+        out = (down, up, by)
+        # Reads while building saw the key without inheritance; stamp after.
+        self._reach[key] = (self._stamp(key), out)
+        return out
+
+    def _spread(self, src: 'Source'):
+        """Yield (path, direction, dist) for every node *src* passes to."""
+        spec, o = src.spec, src.origin
+        limit = spec.depth if spec.depth > 0 else _FAR
+        tree = self.tree
+        if spec.direction in ('down', 'both') and tree is not None and self.is_dir(o):
+            passed: dict[str, tuple] = {o: ()}
+            lo, hi = tree._range(o)
+            for q in tree.sorted[lo:hi]:
+                par = q[:q.rfind('/')]
+                ch = passed.get(par)
+                if ch is None:
+                    continue
+                chain = (par,) + ch
+                if len(chain) > limit:
+                    continue
+                if spec.cond is not None and not self._passes(spec.cond, q, 'down', chain, o):
+                    continue
+                yield q, 'down', len(chain)
+                if q in self.dirs:
+                    passed[q] = chain
+        if spec.direction in ('up', 'both'):
+            node, chain = o, ()
+            while True:
+                i = node.rfind('/')
+                if i <= 0:
+                    break  # the scanned root takes nothing
+                par = node[:i]
+                chain = (node,) + chain
+                if len(chain) > limit:
+                    break
+                if spec.cond is not None and not self._passes(spec.cond, par, 'up', chain, o):
+                    break
+                yield par, 'up', len(chain)
+                node = par
+
+    def _passes(self, cond, q, direction, chain, o) -> bool:
+        env = self.env(q, {'direction': direction, 'depth': len(chain), 'from': chain, 'origin': o})
+        return bool(E.truth(cond, env))
+
+    def inherited(self, key: str, path: str):
+        """(value, origins, direction) inherited by *path*, or None.
+
+        From above, the nearest source wins. From below (a folder taking
+        values from its contents), the folder gets every distinct value, a
+        list if there are several. The closer of the two wins."""
+        if key not in self.sources or key in self._building:
+            return None
+        down, up, _by = self._maps(key)
+        d, u = down.get(path), up.get(path)
+        if d is None and not u:
+            return None
+        udist = min(x[0] for x in u) if u else _FAR
+        useq = max((x[1] for x in u if x[0] == udist), default=-1) if u else -1
+        if d is not None and (d[0] < udist or (d[0] == udist and d[1] > useq)):
+            if key.startswith('#'):
+                return True, [d[2]], 'down'
+            return self.assigned[key][d[2]][0], [d[2]], 'down'
+        if key.startswith('#'):
+            return True, sorted({x[2] for x in u}), 'up'
+        values: list = []
+        origins: list[list[str]] = []
+        for dist, _seq, o in sorted(u):
+            v = self.assigned[key][o][0]
+            for i, w in enumerate(values):
+                if _same(w, v):
+                    origins[i].append(o)
+                    break
+            else:
+                values.append(v)
+                origins.append([o])
+        flat = [o for os in origins for o in os]
+        return (values[0] if len(values) == 1 else values), flat, 'up'
+
+    def reached_by(self, key: str) -> dict[str, set[str]]:
+        """Each live origin of *key* -> the paths it reaches."""
+        if key not in self.sources:
+            return {}
+        return self._maps(key)[2]
+
+
+def _same(a, b) -> bool:
+    return type(a) is type(b) and a == b
+
+
+@dataclass(frozen=True)
+class Inherit:
+    """How a tag or field an action sets is passed on to other nodes.
+
+    *direction*: ``down`` (into a folder's contents), ``up`` (to the
+    folders a file is in) or ``both``. *depth*: how many levels it may pass
+    (0: no limit). *cond*: an expression tested at each node it would pass
+    to, with the context values ``this``, ``direction``, ``depth``,
+    ``from`` and ``origin``; where it's false, that node and everything
+    beyond it don't inherit."""
+
+    direction: str = 'down'
+    depth: int = 0
+    cond: 'E.Expr | None' = None
+
+
+@dataclass(frozen=True)
+class Source:
+    origin: str
+    spec: Inherit
+    uid: str
+    seq: int
 
 
 class Condition:
@@ -286,6 +548,17 @@ def read_field(key: str, path: str, ctx: 'Ctx'):
         v = hit.get(path)
         if v is not None:
             return v[0]
+    if not ctx.known(path):
+        return MISSING
+    own = _read_own(key, path, ctx)
+    if own is MISSING and key in ctx.sources:
+        inh = ctx.inherited(key, path)
+        if inh is not None:
+            return inh[0]
+    return own
+
+
+def _read_own(key: str, path: str, ctx: 'Ctx'):
     ns, _, name = key.partition('.')
     if ns == 'var':
         return MISSING
@@ -325,27 +598,72 @@ def read_field(key: str, path: str, ctx: 'Ctx'):
 
 def _expr_field(key, path, ctx):
     v = read_field(key, path, ctx)
-    return E.PENDING if v is None else v
+    if v is None:
+        ctx.wants.setdefault(field_needs(key), set()).add(path)
+        return E.PENDING
+    return v
 
 
 def provenance(key: str, path: str, ctx: Ctx) -> tuple[str, str, bool, bool]:
-    """(source, backing, writable, inherited) of field *key* on *path*.
+    """(source, backing, writable, inherited) of field *key* (or ``#tag``)
+    on *path*.
 
     backing is "file" (read from the file), "rule" (set by a rule, kept by
     Funnelcake), "write" (set by a rule on a field that would be written
-    back to the file) or "none"."""
+    back to the file), "inherited" (passed on from another node) or
+    "none"."""
+    if key.startswith('#'):
+        tag = key[1:]
+        own = ctx.tags.get(tag)
+        if own and path in own:
+            by = ctx.tag_by.get(tag, {}).get(path)
+            return (by[1] if by else 'rule', 'rule', False, False)
+        inh = ctx.inherited(key, path)
+        if inh is not None:
+            by = ctx.tag_by.get(tag, {}).get(inh[1][0])
+            return (by[1] if by else 'rule', 'inherited', False, True)
+        return ('', 'none', False, False)
     ns, _, name = key.partition('.')
     rec = ctx.facts.get(path, META + ns) if ns not in ('file', 'var') else None
     can_write = bool(rec is not None and rec.extractor and name in rec.writable)
     hit = ctx.assigned.get(key, {}).get(path)
     if hit is not None:
         return (hit[2] or 'rule', 'write' if can_write else 'rule', can_write, False)
+    own = _read_own(key, path, ctx) if ctx.known(path) else MISSING
+    if own is MISSING and key in ctx.sources:
+        inh = ctx.inherited(key, path)
+        if inh is not None:
+            first = ctx.assigned[key][inh[1][0]]
+            return (first[2] or 'rule', 'inherited', can_write, True)
     if ns == 'file':
-        v = read_field(key, path, ctx)
-        return ('file system', 'file' if v not in (None, MISSING) else 'none', False, False)
+        return ('file system', 'file' if own not in (None, MISSING) else 'none', False, False)
     if rec is None or not rec.extractor or name not in (rec.values or {}):
         return ('', 'none', can_write, False)
     return (rec.extractor, 'file', can_write, False)
+
+
+def origin(key: str, path: str, ctx: Ctx) -> tuple[object, bool]:
+    """(origin, inheritable) of *key* on *path*: the path itself for an own
+    value, the node(s) it was inherited from, or MISSING if unset; and
+    whether an own value here is passed on."""
+    src = ctx.sources.get(key, {}).get(path)
+    if key.startswith('#'):
+        own = ctx.tags.get(key[1:])
+        if own and path in own:
+            return path, src is not None
+    elif ctx.assigned.get(key, {}).get(path) is not None:
+        return path, src is not None
+    else:
+        v = _read_own(key, path, ctx) if ctx.known(path) else MISSING
+        if v is None:
+            return E.PENDING, False
+        if v is not MISSING:
+            return path, False
+    inh = ctx.inherited(key, path)
+    if inh is None:
+        return MISSING, False
+    os_ = inh[1]
+    return (os_[0] if len(os_) == 1 else list(os_)), False
 
 
 FIELD_OPS = ('exists', '==', 'contains', 'startswith', 'endswith', 'glob', 'regex',
@@ -497,7 +815,9 @@ class Action:
     itself, everything inside it, or both. ``stop`` keeps all later
     statements from matching or touching its targets. ``set`` gives field
     *field* the value of *value*, evaluated for the matched path (so a
-    folder's contents can all get a value computed from the folder)."""
+    folder's contents can all get a value computed from the folder).
+    *inherit* passes added tags or set values on from each target to
+    other nodes (see :class:`Inherit`)."""
 
     op: str
     tags: tuple[str, ...] = ()
@@ -505,6 +825,7 @@ class Action:
     scope: str = SELF
     field: str = ''
     value: E.Expr | None = None
+    inherit: Inherit | None = None   # for add and set: pass the tags or value on
 
 
 def _new_uid() -> str:
@@ -587,6 +908,8 @@ def mentioned_tags(stmts: Iterable[Statement]) -> list[str]:
                 cond(c)
             for a in s.actions:
                 seen.update(dict.fromkeys(a.tags))
+                if a.inherit is not None and a.inherit.cond is not None:
+                    seen.update(dict.fromkeys(sorted(E.tags_used(a.inherit.cond))))
     return list(seen)
 
 
@@ -626,6 +949,8 @@ class Effect:
     removed: dict[str, frozenset[str]]
     pending: frozenset[str]
     assigned: dict[str, frozenset[str]] = field(default_factory=dict)  # field -> paths set
+    #: key (field, or #tag) -> paths that inherit it from this statement's targets
+    inherited: dict[str, frozenset[str]] = field(default_factory=dict)
 
     @property
     def n_added(self) -> int:
@@ -646,6 +971,17 @@ class Evaluation:
     fields: dict[str, dict[str, tuple]] = field(default_factory=dict)
     #: (facts needed, paths waiting on them), for the background scheduler.
     pending: list[tuple[frozenset[str], frozenset[str]]] = field(default_factory=list)
+    #: The final state, for reading fields, provenance and origins afterwards.
+    ctx: 'Ctx | None' = None
+
+    def read(self, key: str, path: str):
+        return read_field(key, path, self.ctx)
+
+    def provenance(self, key: str, path: str):
+        return provenance(key, path, self.ctx)
+
+    def origin(self, key: str, path: str):
+        return origin(key, path, self.ctx)
 
 
 @dataclass
@@ -832,7 +1168,7 @@ class Evaluator:
             return c.field in self._assigned_now or c.field.startswith('var.')
         if isinstance(c, ExprCondition):
             used = E.fields_used(c.expr)
-            return bool(E.tags_used(c.expr) or used & self._assigned_now
+            return bool(E.tags_used(c.expr) or used & self._assigned_now or E.uses_context(c.expr)
                         or any(k.startswith('var.') for k in used))
         return False
 
@@ -887,12 +1223,13 @@ class Evaluator:
             return self._evaluate(list(program))
 
     def _evaluate(self, program: list[Statement]) -> Evaluation:
-        tags: dict[str, set[str]] = {}
         effects: dict[str, Effect] = {}
         pending: dict[frozenset[str], set[str]] = {}
         state = {'stopped': set(), 'live': self.universe}
-        ctx = self.ctx
-        ctx.tags, ctx.assigned = tags, {}
+        # A fresh state per evaluation; the finished one goes with the result.
+        ctx = self.ctx = Ctx(self.dirs, self.facts, self)
+        tags = ctx.view
+        lost: dict[tuple[str, str], set[str]] = {}  # (source uid, key) -> paths inherited, then removed
         self._assigned_now = frozenset(assigned_fields(program))
 
         def subscope(scope: _Scope, paths) -> _Scope:
@@ -936,9 +1273,11 @@ class Evaluator:
                 affected: set[str] = set()
                 stop_now: set[str] = set()
                 live = state['live']
+                label = s.note or 'rule'
                 for a in s.actions:
+                    seq = ctx.next_seq()
                     if a.op == SET:
-                        waiting = self._set_field(s, a, matched, live, affected, assigned)
+                        waiting = self._set_field(s, a, matched, live, affected, assigned, seq)
                         if waiting:
                             pend = pend | waiting
                             needs = frozenset().union(*(field_needs(k) for k in E.fields_used(a.value)))
@@ -949,19 +1288,38 @@ class Evaluator:
                     affected |= targets
                     if a.op == ADD:
                         for t in a.tags:
-                            cur = tags.setdefault(t, set())
+                            cur = ctx.tags.setdefault(t, set())
                             new = targets - cur
                             if new:
                                 cur |= new
                                 added.setdefault(t, set()).update(new)
+                            if targets:
+                                by = ctx.tag_by.setdefault(t, {})
+                                for q in targets:
+                                    by[q] = (s.uid, label)
+                                ctx.bump('#' + t)
+                                if a.inherit is not None:
+                                    for q in targets:
+                                        ctx.add_source('#' + t, q, a.inherit, s.uid, seq)
                     elif a.op in (REMOVE, CLEAR):
-                        for t in (a.tags if a.op == REMOVE else list(tags)):
-                            cur = tags.get(t)
-                            if cur:
-                                gone = cur & targets
-                                if gone:
-                                    cur -= gone
-                                    removed.setdefault(t, set()).update(gone)
+                        names = a.tags if a.op == REMOVE else sorted(ctx.all_tags())
+                        for t in names:
+                            have = ctx.tagset(t)
+                            gone = targets & have if have else set()
+                            if gone:
+                                removed.setdefault(t, set()).update(gone)
+                                own = ctx.tags.get(t)
+                                # Keep a record of what was inherited until now.
+                                for q in (gone - own if own else gone):
+                                    inh = ctx.inherited('#' + t, q)
+                                    for o in (inh[1] if inh else ()):
+                                        src = ctx.sources['#' + t].get(o)
+                                        if src is not None:
+                                            lost.setdefault((src.uid, '#' + t), set()).add(q)
+                                if own:
+                                    own -= gone
+                                ctx.bump('#' + t)
+                                ctx.mask('#' + t, gone, seq)
                     elif a.op == STOP:
                         stop_now |= targets
                 if s.children and matched:
@@ -969,6 +1327,7 @@ class Evaluator:
                 if stop_now:
                     state['stopped'] |= stop_now
                     state['live'] = state['live'] - stop_now
+                    ctx.stop(stop_now, ctx.next_seq())
                 effects[s.uid] = Effect(matched, frozenset(affected),
                                         {k: frozenset(v) for k, v in added.items()},
                                         {k: frozenset(v) for k, v in removed.items()}, frozenset(pend),
@@ -976,15 +1335,36 @@ class Evaluator:
 
         try:
             run(program, _Scope(self.universe, None))
+            frozen = {}
+            for t in sorted(ctx.all_tags()):
+                members = frozenset(ctx.tagset(t))
+                if members:
+                    frozen[t] = members
+            # What each statement's sources passed on, as of the end.
+            acc: dict[tuple[str, str], set[str]] = {}
+            for key, srcs in ctx.sources.items():
+                reached = ctx.reached_by(key)
+                owners = ctx.tags.get(key[1:], set()) if key.startswith('#') else ctx.assigned.get(key, {})
+                for o, src in srcs.items():
+                    got = reached.get(o)
+                    if got:
+                        acc.setdefault((src.uid, key), set()).update(q for q in got if q not in owners)
+            for (uid, key), paths in lost.items():
+                acc.setdefault((uid, key), set()).update(paths)
+            for (uid, key), paths in acc.items():
+                eff = effects.get(uid)
+                if eff is not None and paths:
+                    eff.inherited[key] = frozenset(paths)
         finally:
-            fields, ctx.tags, ctx.assigned = ctx.assigned, {}, {}
             self._assigned_now = frozenset()
-        frozen = {k: frozenset(v) for k, v in tags.items()}
+        for needs, paths in ctx.wants.items():
+            if needs - {'kind'}:
+                pending.setdefault(needs, set()).update(paths)
         tagged = frozenset().union(*frozen.values()) if frozen else frozenset()
-        return Evaluation(frozen, self.universe - tagged, effects, frozenset(state['stopped']), fields,
-                          [(k, frozenset(v)) for k, v in pending.items()])
+        return Evaluation(frozen, self.universe - tagged, effects, frozenset(state['stopped']),
+                          ctx.assigned, [(k, frozenset(v)) for k, v in pending.items()], ctx)
 
-    def _set_field(self, rule: Rule, a: Action, matched, live, affected, assigned) -> set[str]:
+    def _set_field(self, rule: Rule, a: Action, matched, live, affected, assigned, seq=0) -> set[str]:
         """Apply a Set action; return the matched paths whose value is pending."""
         if not a.field or a.value is None or not matched:
             return set()
@@ -994,19 +1374,32 @@ class Evaluator:
         done = assigned.setdefault(a.field, set())
         simple = a.target in ('', '.') and a.scope == SELF
         waiting = set()
+        values = []
+        # Evaluate everything first, so a rule reading the field it sets
+        # sees the values from before it, not a half-updated mix.
         for m in matched:
             v = E.evaluate(a.value, ctx.env(m))
             if v is E.PENDING:
                 waiting.add(m)
                 continue
+            values.append((m, v))
+        cleared = set()
+        for m, v in values:
             targets = ({m} & live) if simple else self._targets(frozenset((m,)), a, live)
             for t in targets:
                 if v is MISSING:
                     store.pop(t, None)
+                    cleared.add(t)
                 else:
                     store[t] = (v, rule.uid, label)
+                    if a.inherit is not None:
+                        ctx.add_source(a.field, t, a.inherit, rule.uid, seq)
             affected |= targets
             done |= targets
+        if values:
+            ctx.bump(a.field)
+        if cleared:
+            ctx.mask(a.field, cleared, seq)
         return waiting
 
 
@@ -1114,3 +1507,80 @@ def move(stmts: list[Statement], uid: str, target: str | None, where: str) -> bo
     if not insert(stmts, s, target, where):
         stmts.append(s)
     return True
+
+
+# --------------------------------------------------------------------------
+# Explaining one path
+
+
+def _key_token(key: str):
+    return ('tag', key[1:]) if key.startswith('#') else ('field', key)
+
+
+def explain(stmts: list[Statement], ev: Evaluation, path: str) -> list[tuple[Statement, int, list]]:
+    """What each statement did to *path* in *ev*, in program order:
+    (statement, depth, notes), each note a list of description tokens.
+    Statements that didn't touch the path are left out."""
+    ctx = ev.ctx
+    out = []
+    for s, depth, _p in walk(stmts):
+        eff = ev.effects.get(s.uid)
+        if eff is None:
+            continue
+        notes: list[list] = []
+        if path in eff.pending:
+            notes.append([('dim', 'waiting for file details')])
+        if isinstance(s, If):
+            if path in eff.matched:
+                notes.append([('word', 'condition is true')])
+        elif isinstance(s, Rule):
+            if path in eff.matched:
+                notes.append([('word', 'matched')])
+            # In the order the rule's actions run.
+            seen: set = set()
+            for a in s.actions:
+                if a.op == SET and a.field and a.field not in seen:
+                    seen.add(a.field)
+                    if path in eff.assigned.get(a.field, ()):
+                        hit = ev.fields.get(a.field, {}).get(path)
+                        tail = [('word', 'to'), ('lit', _short(hit[0]))] if hit and hit[1] == s.uid else []
+                        notes.append([('sym', '≔'), ('field', a.field)] + tail)
+                names = a.tags if a.op in (ADD, REMOVE) else sorted(eff.removed) if a.op == CLEAR else ()
+                for t in names:
+                    which = eff.added if a.op == ADD else eff.removed
+                    if (a.op, t) not in seen and path in which.get(t, ()):
+                        seen.add((a.op, t))
+                        notes.append([('sym', '＋' if a.op == ADD else '−'), ('tag', t)])
+            if ctx is not None:
+                for k, srcs in sorted(ctx.sources.items()):
+                    src = srcs.get(path)
+                    if src is not None and src.uid == s.uid:
+                        n = len(ctx.reached_by(k).get(path, ()))
+                        sym = {'down': '⤓', 'up': '⤒'}.get(src.spec.direction, '⇅')
+                        notes.append([('sym', sym), ('word', 'passes'), _key_token(k),
+                                      ('word', f'on to {n:,} item' + ('s' if n != 1 else ''))])
+                for k, ps in sorted(eff.inherited.items()):
+                    if path not in ps:
+                        continue
+                    reached = ctx.reached_by(k)
+                    mine = {o: src for o, src in ctx.sources.get(k, {}).items() if src.uid == s.uid}
+                    origins = sorted(o for o in mine if path in reached.get(o, ()))
+                    if not origins:
+                        # Inherited, then removed: name the nearest of this rule's sources above.
+                        up = [a for a in mine if path.startswith(a + '/')]
+                        origins = sorted(up, key=len, reverse=True)[:1] or sorted(mine)[:1]
+                    if origins:
+                        more = f' and {len(origins) - 1} more' if len(origins) > 1 else ''
+                        sym = '⤒' if origins[0].startswith(path + '/') else '⤓'
+                        notes.append([('sym', sym), ('word', 'inherits'), _key_token(k), ('word', 'from'),
+                                      ('pattern', origins[0])] + ([('dim', more)] if more else []))
+            if path in eff.affected and not notes:
+                notes.append([('word', 'affected as a target')])
+        if notes:
+            out.append((s, depth, notes))
+    return out
+
+
+def _short(v, n: int = 60) -> str:
+    t = ', '.join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
+    return t if len(t) <= n else t[:n - 1] + '…'

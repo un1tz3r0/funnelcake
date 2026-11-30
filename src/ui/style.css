@@ -95,6 +95,12 @@
 .expr-editor .expr-template {
   border-style: dashed;
 }
+.expr-editor button.chip-var {
+  color: #26a269;
+}
+.expr-editor .expr-at {
+  border-color: alpha(#26a269, 0.5);
+}
 .expr-editor .expr-punct {
   opacity: 0.55;
   font-weight: bold;

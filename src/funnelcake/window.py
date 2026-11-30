@@ -69,12 +69,20 @@ def _fresh_uids(s: P.Statement) -> P.Statement:
     return s
 
 
-def _path_tags(tags: dict[str, frozenset[str]]) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for t in sorted(tags):
-        for p in tags[t]:
-            out.setdefault(p, []).append(t)
+def _path_tags(ev: P.Evaluation) -> dict[str, list[tuple[str, bool]]]:
+    """path -> [(tag, inherited)], from an evaluation."""
+    out: dict[str, list[tuple[str, bool]]] = {}
+    own = ev.ctx.tags if ev.ctx is not None else {}
+    for t in sorted(ev.tags):
+        mine = own.get(t) or ()
+        for p in ev.tags[t]:
+            out.setdefault(p, []).append((t, p not in mine))
     return out
+
+
+def _short(v, n=48) -> str:
+    t = ', '.join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
+    return t if len(t) <= n else t[:n - 1] + '…'
 
 
 class _Shown:
@@ -122,7 +130,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         self.previous_program: list[P.Statement] = copy.deepcopy(self.program)
         self._last_key, self._last_program = _key(self.program), copy.deepcopy(self.program)
         self.result = None
-        self.path_tags: dict[str, list[str]] = {}
+        self.path_tags: dict[str, list[tuple[str, bool]]] = {}
         self.selected_tag: str | None = None
         self._shown: _Shown | None = None
         self._tag_buttons: dict[str, Gtk.ToggleButton] = {}
@@ -427,7 +435,7 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         def work():
             try:
                 res = session.evaluate(program, baseline)
-                res = (res, _path_tags(res.current.tags))
+                res = (res, _path_tags(res.current))
             except Exception as e:  # noqa: BLE001
                 res = e
             _main(self._on_evaluated, session, res)
@@ -527,9 +535,11 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
                 paths = frozenset()
                 status = 'This statement doesn’t run (disabled, or its parent matched nothing)'
             else:
-                paths = eff.matched if matched_view else eff.affected
+                inherited = frozenset().union(*eff.inherited.values()) if eff.inherited else frozenset()
+                paths = eff.matched if matched_view else eff.affected | inherited
                 pend = f' · {len(eff.pending):,} waiting for file details' if eff.pending else ''
-                status = f'{len(eff.matched):,} matched · {len(eff.affected):,} affected{pend}'
+                inh = f' · {len(inherited - eff.affected):,} inherit' if inherited else ''
+                status = f'{len(eff.matched):,} matched · {len(eff.affected):,} affected{inh}{pend}'
             shown = _Shown(('rule', stmt.uid, matched_view), paths)
             shown.fields = [a.field for a in getattr(stmt, 'actions', ()) if a.op == P.SET and a.field]
         else:
@@ -586,13 +596,19 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
             if fields and self.result is not None:
                 # A Set rule is selected: show the values it gives each file.
                 parts = []
+                cur = self.result.current
                 for key in fields:
-                    hit = self.result.current.fields.get(key, {}).get(p)
-                    value = GLib.markup_escape_text(str(hit[0])) if hit else '<i>unset</i>'
-                    parts.append(markup([('field', key)]) + f' <span alpha="60%">=</span> <tt>{value}</tt>')
+                    hit = cur.fields.get(key, {}).get(p)
+                    if hit:
+                        value = f'<tt>{GLib.markup_escape_text(_short(hit[0]))}</tt>'
+                    else:
+                        inh = cur.ctx.inherited(key, p) if cur.ctx is not None else None
+                        value = (f'<tt>{GLib.markup_escape_text(_short(inh[0]))}</tt> <span alpha="60%">'
+                                 f'{"⤓" if inh[2] == "down" else "⤒"}</span>') if inh else '<i>unset</i>'
+                    parts.append(markup([('field', key)]) + f' <span alpha="60%">=</span> {value}')
                 tags.set_markup('   '.join(parts))
             else:
-                tags.set_markup(' '.join(tag_chip(t) for t in self.path_tags.get(p, ())))
+                tags.set_markup(' '.join(tag_chip(t, inh) for t, inh in self.path_tags.get(p, ())))
 
         f.connect('setup', setup)
         f.connect('bind', bind)
@@ -604,9 +620,8 @@ class FunnelcakeWindow(Adw.ApplicationWindow):
         item = view.get_model().get_item(position)
         if item is not None:
             path = item.get_string()
-            set_by_rules = {k: v[path] for k, v in self.result.current.fields.items() if path in v} \
-                if self.result else {}
-            FileDetails(self.session, path, self.path_tags.get(path, []), set_by_rules).present(self)
+            FileDetails(self.session, path, self.result.current if self.result else None,
+                        self.program).present(self)
 
     def _shown_paths(self) -> list[str]:
         return sorted(self._shown.paths) if self._shown else []

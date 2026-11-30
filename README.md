@@ -106,8 +106,12 @@ chip you clicked; clicking an operator lets you change it.
   numbers, dates (year, month, format_date), paths (basename, parent,
   common_path, relative_path), lists, logic (if, default) and provenance:
   `is_set`, `source` (which extractor or rule a value came from),
-  `backing` (*file*, *rule*, or *write* when a rule set a field that can be
-  written back), `writable` and `inherited`.
+  `backing` (*file*, *rule*, *write* when a rule set a field that can be
+  written back, or *inherited*), `writable`, `inherited`, `origin` and
+  `inheritable`. These take a field or a tag.
+- **this** is the file or folder the expression is evaluated for, and
+  **… of …** evaluates part of an expression at another node:
+  `audio.album of parent(this)`, `tagged #repo of from[0]`.
 - **Set Field** gives a field the value of an expression, computed for each
   matched item, and applied to it or to a relative path. `var.*` fields are
   variables: kept per file by Funnelcake, never written anywhere. Rules
@@ -116,6 +120,36 @@ chip you clicked; clicking an operator lets you change it.
   write: files change only when a plan is applied.
 - **If** blocks run their rules for the items where the expression is true,
   and an optional **else** branch for the rest.
+
+### Inheritance
+
+An Add Tags or Set Field action can **pass on** what it sets: **down**
+into a folder's contents, **up** to the folders an item is in, or both,
+optionally limited to a number of levels and by an **only while**
+expression. Nothing is copied: whenever a tag or field is read (by a later
+rule, the results, or the details view) Funnelcake looks for the nearest
+item that passes it on, the way CSS inherits styles.
+
+- An item's own value always beats an inherited one, and the nearest
+  source wins. A folder that takes values from below gets every distinct
+  value, with where each came from.
+- The *only while* expression is tested at each item the value would pass
+  to. Where it is false, that item and everything beyond it don't inherit.
+  Besides `this` it can use `direction` (*down* or *up*), `depth` (levels
+  from the origin), `from[n]` (the items passed through, nearest first:
+  `from[0]` is the one it would come from) and `origin`. For example,
+  `#code` passed down *only while* `not tagged #repo` stops at nested
+  repositories, which have their own.
+- Removing a tag from an item also hides the inherited copy there, from
+  every source before the removal.
+- Inherited tags show as pale chips with ⤓; rules list how many more items
+  inherit from them.
+
+Activating a file in the results opens its **details**: every field with
+its source, every tag with where it came from (the rule, or the item it was
+inherited from), and a **History** of what each rule did to it in the last
+evaluation, top to bottom: matched, tags added and removed, fields set,
+what it inherited and from where, and what it passes on.
 
 ### Extractor plugins
 
@@ -189,9 +223,6 @@ tests/                 pytest for the core
 
 ## Roadmap
 
-- **Inheritance:** tags and fields passed down into folders or up to them,
-  with depth or condition limits, resolved when read; an Explain view that
-  shows which rules and files each value came from
 - **Plan and apply:** metadata write-back and move, copy and
   rename-by-template, always as a previewed plan you apply explicitly; path
   functions (common subpath, relative path)

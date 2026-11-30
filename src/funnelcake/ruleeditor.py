@@ -37,6 +37,8 @@ OPS = ((P.ADD, 'Add Tags'), (P.REMOVE, 'Remove Tags'), (P.CLEAR, 'Clear All Tags
 SCOPES = ((P.SELF, 'Itself'), (P.CONTENTS, 'Everything inside'), (P.BOTH, 'Itself and everything inside'))
 TARGETS = (('.', 'The matched item'), ('..', 'Its folder'), ('', 'Another path…'))
 KINDS = (('any', 'Files and folders'), ('file', 'Files only'), ('dir', 'Folders only'))
+INHERIT = (('', 'Don’t pass on'), ('down', '⤓ Down, into the contents'),
+           ('up', '⤒ Up, to the folders it is in'), ('both', '⇅ Both ways'))
 
 
 def parse_tags(text: str) -> tuple[str, ...]:
@@ -286,7 +288,63 @@ class ActionEditor(_Card):
         scope = _dropdown(SCOPES, action.scope, lambda s: self._set(scope=s))
         scope.set_hexpand(True)
         grid.attach(scope, 1, 2, 1, 1)
+        if action.op in (P.ADD, P.SET):
+            self._inherit_editors(grid, action, context)
         self._sync()
+
+    def _inherit_editors(self, grid, a, context):
+        h = a.inherit
+        grid.attach(Gtk.Label(label='Pass on', xalign=0, css_classes=['dim-label']), 0, 3, 1, 1)
+        dd = _dropdown(INHERIT, h.direction if h else '', self._set_direction,
+                       'Let other files and folders inherit what this sets, when they are read')
+        dd.set_hexpand(True)
+        grid.attach(dd, 1, 3, 1, 1)
+        if h is None:
+            return
+        grid.attach(Gtk.Label(label='Levels', xalign=0, css_classes=['dim-label']), 0, 4, 1, 1)
+        depth = Gtk.SpinButton.new_with_range(0, 99, 1)
+        depth.set_value(h.depth)
+        depth.set_tooltip_text('How many folder levels it may pass; 0 for no limit')
+        depth.connect('value-changed', lambda w: self._set_inherit(depth=int(w.get_value())))
+        row = Gtk.Box(spacing=6)
+        row.append(depth)
+        self.depth_hint = Gtk.Label(xalign=0, css_classes=['dim-label', 'caption'])
+        row.append(self.depth_hint)
+        grid.attach(row, 1, 4, 1, 1)
+        self._depth_hint(h.depth)
+        self.append(Gtk.Label(label='Only while', xalign=0, css_classes=['dim-label', 'caption']))
+        self.cond_ed = ExprEditor(h.cond or E.Hole('bool'), 'bool', self._set_cond, context, inheritance=True)
+        self.append(self.cond_ed)
+        self.append(Gtk.Label(
+            label='Tested at each node it would pass to: where it’s false, that node and everything '
+                  'beyond it don’t inherit. this is that node, from[0] the one it would come from, '
+                  'origin where it started, depth how far it has come. Leave empty to always pass on.',
+            xalign=0, wrap=True, css_classes=['caption', 'dim-label']))
+
+    def _depth_hint(self, n):
+        if getattr(self, 'depth_hint', None) is not None:
+            self.depth_hint.set_text('no limit' if n == 0 else f'level{"s" if n != 1 else ""}')
+
+    def _set_direction(self, key):
+        h = self.action.inherit
+        new = None if not key else P.Inherit(key, h.depth if h else 0, h.cond if h else None)
+        rebuild = (h is None) != (new is None)
+        self._set(inherit=new)
+        if rebuild:
+            GLib.idle_add(lambda: self.rebuild() and False)
+
+    def _set_inherit(self, **changes):
+        h = self.action.inherit
+        if h is None:
+            return
+        d = {'direction': h.direction, 'depth': h.depth, 'cond': h.cond}
+        d.update(changes)
+        if 'depth' in changes:
+            self._depth_hint(d['depth'])
+        self._set(inherit=P.Inherit(**d))
+
+    def _set_cond(self, e):
+        self._set_inherit(cond=None if isinstance(e, E.Hole) else e)
 
     def _set_editors(self, a, context):
         self.append(Gtk.Label(label='Field', xalign=0, css_classes=['dim-label', 'caption']))
@@ -319,7 +377,7 @@ class ActionEditor(_Card):
             self._set(op=op, field='var.value', value=E.Hole('any'))
         else:
             self._set(op=op)
-        if (op == P.SET) != (was == P.SET):
+        if (op == P.SET) != (was == P.SET) or (op in (P.ADD, P.SET)) != (was in (P.ADD, P.SET)):
             GLib.idle_add(lambda: self.rebuild() and False)
 
     def _set_target_preset(self, key):
@@ -336,8 +394,10 @@ class ActionEditor(_Card):
     def _set(self, **changes):
         a = self.action
         fields = {'op': a.op, 'tags': a.tags, 'target': a.target, 'scope': a.scope,
-                  'field': a.field, 'value': a.value}
+                  'field': a.field, 'value': a.value, 'inherit': a.inherit}
         fields.update(changes)
+        if fields['op'] not in (P.ADD, P.SET):
+            fields['inherit'] = None
         if fields['op'] != P.SET:
             fields['field'], fields['value'] = '', None
         if fields['op'] in (P.CLEAR, P.STOP, P.SET):

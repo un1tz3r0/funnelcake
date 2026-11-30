@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""File details: every field a file has, where each came from, and
-whether it could be written back.
+"""File details: every tag and field a file has, where each came from
+(an extractor, a rule, or another file or folder it was inherited from),
+whether it could be written back, and the history of what each rule did to
+the file in the last evaluation.
 
 Opening the dialog asks the workers for any namespace not extracted yet,
 at interactive priority, and the dialog fills in as results arrive.
@@ -10,9 +12,9 @@ from __future__ import annotations
 
 from gi.repository import Adw, GLib, Gtk
 
-from .core import extractors as X, program as P
+from .core import describe as D, extractors as X, program as P
 from .core.scheduler import INTERACTIVE
-from .tokens import tag_chip
+from .tokens import markup, tag_chip
 
 REFRESH_MS = 400
 
@@ -26,11 +28,10 @@ def _fmt(v) -> str:
 
 
 class FileDetails(Adw.Dialog):
-    def __init__(self, session, path: str, tags: list[str], set_by_rules: dict | None = None):
-        super().__init__(title=path.rsplit('/', 1)[-1] or path, content_width=520, content_height=640)
+    def __init__(self, session, path: str, evaluation: P.Evaluation | None = None, program=()):
+        super().__init__(title=path.rsplit('/', 1)[-1] or path, content_width=560, content_height=680)
         self.session, self.path = session, path
-        self.tags = tags
-        self.set_by_rules = set_by_rules or {}  # key -> (value, rule uid, label)
+        self.evaluation, self.program = evaluation, list(program)
         self.page = Adw.PreferencesPage()
         view = Adw.ToolbarView(content=self.page)
         view.add_top_bar(Adw.HeaderBar())
@@ -52,8 +53,8 @@ class FileDetails(Adw.Dialog):
         return {ns: store.get(self.path, P.META + ns) for ns in X.namespaces()}
 
     def _refresh(self):
-        ev = self.session.evaluator
-        ctx = ev.ctx
+        ev = self.evaluation
+        ctx = ev.ctx if ev is not None and ev.ctx is not None else self.session.evaluator.ctx
         records = self._records()
         file_vals = {f.key: P.read_field(f.key, self.path, ctx) for f in X.all_fields(include_file=True)
                      if f.namespace == 'file'}
@@ -74,28 +75,87 @@ class FileDetails(Adw.Dialog):
         self._groups = []
 
         head = Adw.PreferencesGroup(title='File', description=GLib.markup_escape_text(self.path))
-        if self.tags:
-            row = Adw.ActionRow(title='Tags', use_markup=True)
-            lab = Gtk.Label(use_markup=True, wrap=True, xalign=1)
-            lab.set_markup(' '.join(tag_chip(t) for t in self.tags))
-            row.add_suffix(lab)
-            head.add(row)
+        ev = self.evaluation
+        ctx = ev.ctx if ev is not None else None
         for key, v in file_vals.items():
             fi = next(f for f in X.all_fields(include_file=True) if f.key == key)
             head.add(self._row(fi.label, key, '…' if v is None else '—' if v is P.MISSING else _fmt(v),
                                'stat / libmagic'))
         self._add(head)
+        if ctx is None:
+            return self._extracted(records)
 
-        if self.set_by_rules:
-            g = Adw.PreferencesGroup(title='Set by rules',
-                                     description='Values rules gave this file. Fields that can be written '
-                                                 'back are only written when you apply a plan.')
-            for key, (value, _uid, label) in sorted(self.set_by_rules.items()):
-                rec = records.get(key.partition('.')[0])
-                g.add(self._row(key, f'by “{label}”', _fmt(value), None,
-                                writable=bool(rec and rec.extractor and key.partition('.')[2] in rec.writable)))
+        tags = sorted(t for t, members in ev.tags.items() if self.path in members)
+        if tags:
+            g = Adw.PreferencesGroup(title='Tags')
+            for t in tags:
+                source, backing, _w, inherited = ev.provenance('#' + t, self.path)
+                where = ev.origin('#' + t, self.path)[0]
+                if inherited:
+                    origins = where if isinstance(where, list) else [where]
+                    sub = f'⤓ inherited from {origins[0]}' + (f' and {len(origins) - 1} more'
+                                                              if len(origins) > 1 else '')
+                    sub += f' · added there by “{source}”'
+                else:
+                    sub = f'added by “{source}”'
+                    if ev.origin('#' + t, self.path)[1]:
+                        sub += ' · passed on'
+                row = Adw.ActionRow(title=tag_chip(t, inherited), use_markup=True,
+                                    subtitle=GLib.markup_escape_text(sub), subtitle_selectable=True)
+                g.add(row)
             self._add(g)
 
+        # Fields rules gave this file, or that it inherits.
+        keys = sorted(set(ev.fields) | {k for k in ctx.sources if not k.startswith('#')})
+        rows = []
+        for key in keys:
+            own = ev.fields.get(key, {}).get(self.path)
+            if own is not None:
+                rec = records.get(key.partition('.')[0])
+                passed = ev.origin(key, self.path)[1]
+                rows.append(self._row(key, f'by “{own[2]}”' + (' · passed on' if passed else ''), _fmt(own[0]),
+                                      None, writable=bool(rec and rec.extractor
+                                                          and key.partition('.')[2] in rec.writable)))
+                continue
+            inh = ctx.inherited(key, self.path) if key in ctx.sources else None
+            if inh is None or P._read_own(key, self.path, ctx) is not P.MISSING:
+                continue
+            value, origins, direction = inh
+            arrow = '⤓' if direction == 'down' else '⤒'
+            sub = f'{arrow} inherited from {origins[0]}' + (f' and {len(origins) - 1} more'
+                                                             if len(origins) > 1 else '')
+            rows.append(self._row(key, sub, _fmt(value), None))
+        if rows:
+            g = Adw.PreferencesGroup(title='Set by rules',
+                                     description='Values rules gave this file, or that it inherits. Fields '
+                                                 'that can be written back are only written when you apply '
+                                                 'a plan.')
+            for r in rows:
+                g.add(r)
+            self._add(g)
+
+        self._extracted(records)
+        self._history()
+
+    def _history(self):
+        ev = self.evaluation
+        steps = P.explain(self.program, ev, self.path) if self.program else []
+        g = Adw.PreferencesGroup(title='History',
+                                 description='What each rule did to this item in the last evaluation, '
+                                             'top to bottom.' if steps else
+                                             'No rule matched or changed this item.')
+        for stmt, depth, notes in steps:
+            title = markup(D.statement(stmt)) if not isinstance(stmt, P.Group) else 'Group'
+            if stmt.note:
+                title = f'<b>{GLib.markup_escape_text(stmt.note)}</b>  <span alpha="60%">{title}</span>'
+            row = Adw.ActionRow(title=title, use_markup=True,
+                                subtitle='   '.join(markup(n) for n in notes))
+            row.set_title_lines(2)
+            row.set_margin_start(depth * 18)
+            g.add(row)
+        self._add(g)
+
+    def _extracted(self, records):
         infos = {f.key: f for f in X.all_fields()}
         for ns, rec in sorted(records.items()):
             if rec is None:

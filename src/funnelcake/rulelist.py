@@ -196,8 +196,9 @@ class StatementRow(Gtk.ListBoxRow):
             return
         n = len(eff.affected) if self.stmt.actions else len(eff.matched)
         sets = sum(len(v) for v in eff.assigned.values())
+        inh = len(frozenset().union(*eff.inherited.values()) - eff.affected) if eff.inherited else 0
         pend = '…' if eff.pending else ''
-        self.count.set_text(f'{n:,}{pend}')
+        self.count.set_text(f'{n:,}{pend}' + (f' ⤓{inh:,}' if inh else ''))
         tip = [f'Matched {len(eff.matched):,}']
         if self.stmt.actions:
             tip.append(f'affected {len(eff.affected):,}')
@@ -205,6 +206,8 @@ class StatementRow(Gtk.ListBoxRow):
             tip.append(f'tags +{eff.n_added:,} −{eff.n_removed:,}')
         if sets:
             tip.append(f'set {sets:,} values')
+        if inh:
+            tip.append(f'{inh:,} more inherit')
         if eff.pending:
             tip.append(f'{len(eff.pending):,} waiting for file details')
         self.count.set_tooltip_text(' · '.join(tip))

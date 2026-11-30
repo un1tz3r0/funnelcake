@@ -41,8 +41,14 @@ optionally ``else``. A Set action is ``{set = "var.dest", value = EXPR}``.
 Expressions are one-key tables: ``{lit = V}``, ``{field = "audio.artist"}``,
 ``{tag = "junk"}``, ``{fn = "lower", args = [E]}``, ``{op = "and", args =
 [E, E]}``, ``{template = ["Music/", {field = "audio.artist"}]}`` and
-``{hole = "bool"}`` for a slot not filled in yet. Conditions can be
+``{hole = "bool"}`` for a slot not filled in yet, ``{var = "this"}`` (or
+``{var = "from", index = 0}``) for a context value and ``{at = EXPR, of =
+EXPR}`` for an expression evaluated at another node. Conditions can be
 ``{expr = EXPR}``.
+
+Add and Set actions can pass what they set on to other nodes:
+``inherit = {direction = "down", depth = 2, when = EXPR}`` (direction
+down, up or both; depth 0 or absent for no limit; ``when`` optional).
 
 Version 1 rulesets (``+set``/``-set`` rules over flat matchers) are
 converted on load.
@@ -85,6 +91,10 @@ def expr_to_data(e: E.Expr) -> dict:
         return {'template': [p if isinstance(p, str) else expr_to_data(p) for p in e.parts]}
     if isinstance(e, E.Hole):
         return {'hole': e.want}
+    if isinstance(e, E.Var):
+        return {'var': e.name} if e.index is None else {'var': e.name, 'index': e.index}
+    if isinstance(e, E.At):
+        return {'at': expr_to_data(e.body), 'of': expr_to_data(e.node)}
     raise TypeError(f'cannot serialize {e!r}')
 
 
@@ -110,6 +120,13 @@ def expr_from_data(d) -> E.Expr:
         return E.Template(tuple(p if isinstance(p, str) else expr_from_data(p) for p in d['template']))
     if 'hole' in d:
         return E.Hole(str(d['hole']))
+    if 'var' in d:
+        if d['var'] not in E.VARS:
+            raise ValueError(f'unknown context value {d["var"]!r}')
+        i = d.get('index')
+        return E.Var(str(d['var']), None if i is None else int(i))
+    if 'at' in d:
+        return E.At(expr_from_data(d.get('of', {'hole': 'text'})), expr_from_data(d['at']))
     raise ValueError(f'unknown expression {d!r}')
 
 
@@ -196,7 +213,26 @@ def action_to_data(a: P.Action) -> dict:
         d['target'] = a.target
     if a.scope != P.SELF:
         d['scope'] = a.scope
+    if a.inherit is not None:
+        h: dict = {'direction': a.inherit.direction}
+        if a.inherit.depth:
+            h['depth'] = a.inherit.depth
+        if a.inherit.cond is not None:
+            h['when'] = expr_to_data(a.inherit.cond)
+        d['inherit'] = h
     return d
+
+
+def _inherit_from_data(h) -> P.Inherit | None:
+    if h is None:
+        return None
+    if not isinstance(h, dict):
+        raise ValueError(f'inherit must be a table, got {h!r}')
+    direction = h.get('direction', 'down')
+    if direction not in ('down', 'up', 'both'):
+        raise ValueError(f'unknown inherit direction {direction!r}')
+    return P.Inherit(direction, int(h.get('depth', 0)),
+                     expr_from_data(h['when']) if 'when' in h else None)
 
 
 def action_from_data(d: dict) -> P.Action:
@@ -207,11 +243,12 @@ def action_from_data(d: dict) -> P.Action:
     scope = d.get('scope', P.SELF)
     if scope not in (P.SELF, P.CONTENTS, P.BOTH):
         raise ValueError(f'unknown scope {scope!r}')
+    inherit = _inherit_from_data(d.get('inherit'))
     if op == P.SET:
         return P.Action(op, (), str(d.get('target', '.')), scope, str(d['set']),
-                        expr_from_data(d.get('value', {'hole': 'any'})))
+                        expr_from_data(d.get('value', {'hole': 'any'})), inherit)
     tags = tuple(_str_list(d[op])) if op in (P.ADD, P.REMOVE) else ()
-    return P.Action(op, tags, str(d.get('target', '.')), scope)
+    return P.Action(op, tags, str(d.get('target', '.')), scope, inherit=inherit if op == P.ADD else None)
 
 
 # -- statements <-> plain data -------------------------------------------------

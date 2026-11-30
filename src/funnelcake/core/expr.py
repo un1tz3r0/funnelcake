@@ -12,7 +12,18 @@ text syntax to parse). They are evaluated for one path at a time:
 * ``Call``: a function from :data:`FUNCTIONS`.
 * ``Op``: ``and or not == != < <= > >= + - * /`` and ``~`` (join as text).
 * ``Template``: text with fields in it, e.g. ``Music/{audio.artist}``.
+* ``Var``: a value from the context the expression runs in (see
+  :data:`VARS`): ``this`` is the file or folder being evaluated; an
+  inheritance condition also sees ``direction``, ``depth``, ``from[n]``
+  (the nodes the value passed through, nearest first, so ``from[0]`` is
+  the immediate parent or child and ``from[-1]`` the origin) and
+  ``origin``.
+* ``At``: evaluate an expression at another file or folder, e.g.
+  ``audio.album of parent(this)`` or ``tagged #repo of origin``. Inside it,
+  ``this`` is that other node.
 * ``Hole``: an empty slot the user hasn't filled in yet.
+
+Paths are index paths such as ``/home/a/x.txt``; the scanned root is ``""``.
 
 Results are a value, :data:`MISSING` (the field isn't set, or a function
 had nothing to work on), or :data:`PENDING` (a fact the value depends on
@@ -103,8 +114,45 @@ class Template(Expr):
     parts: tuple[object, ...] = ()  # str or Expr
 
 
+@dataclass(frozen=True)
+class Var(Expr):
+    name: str
+    index: int | None = None     # for list values: from[0], from[-1]
+
+
+@dataclass(frozen=True)
+class At(Expr):
+    node: Expr
+    body: Expr
+
+    @property
+    def args(self):
+        return (self.body, self.node)
+
+
+#: Context values: name -> (type, label, doc, inheritance only)
+VARS = {
+    'this': ('text', 'this', 'The file or folder this is evaluated for', False),
+    'direction': ('text', 'direction', 'Which way the value is passing: “down” or “up”', True),
+    'depth': ('number', 'depth', 'How many levels the value has passed from its origin', True),
+    'from': ('list', 'from', 'The nodes the value passed through, nearest first; the last is the origin', True),
+    'origin': ('text', 'origin', 'Where the inherited value started', True),
+}
+
+
+def var_type(v: 'Var') -> str:
+    t = VARS.get(v.name, ('any',))[0]
+    return 'text' if (v.name == 'from' and v.index is not None) else t
+
+
+def var_label(v: 'Var') -> str:
+    if v.index is None:
+        return v.name
+    return f'{v.name}[{v.index}]'
+
+
 def children(e: Expr) -> tuple[Expr, ...]:
-    if isinstance(e, (Call, Op)):
+    if isinstance(e, (Call, Op, At)):
         return e.args
     if isinstance(e, Template):
         return tuple(p for p in e.parts if isinstance(p, Expr))
@@ -135,6 +183,12 @@ def has_holes(e: Expr) -> bool:
     return any(isinstance(n, Hole) for n in walk(e))
 
 
+def uses_context(e: Expr) -> bool:
+    """Whether *e* looks at other nodes or context values, so its result
+    for a path can't be cached on that path's facts alone."""
+    return any(isinstance(n, (Var, At)) for n in walk(e))
+
+
 # --------------------------------------------------------------------------
 # Functions
 
@@ -147,7 +201,7 @@ class Func:
     category: str
     doc: str
     impl: Callable
-    takes_field: bool = False   # gets the field key and the env, not a value
+    takes_field: bool = False   # gets the field key ('#tag' for a tag) and the env, not a value
     lazy: bool = False          # gets unevaluated args and the env
 
 
@@ -335,7 +389,7 @@ def _rel(p, base):
 
 # Lists
 function('count', [('list', 'list')], 'number', 'List', 'Number of items')(
-    lambda v: len(v) if isinstance(v, (list, tuple)) else 1)
+    lambda v: 0 if v is MISSING else len(v) if isinstance(v, (list, tuple)) else 1)
 function('first', [('list', 'list')], 'any', 'List', 'The first item')(
     lambda v: (v[0] if v else MISSING) if isinstance(v, (list, tuple)) else v)
 function('join', [('list', 'list'), ('separator', 'text')], 'text', 'List', 'Items joined into text')(
@@ -388,9 +442,35 @@ def _writable(key, env):
 
 
 @function('inherited', [('field', 'field')], 'bool', 'Field',
-          'Whether the value comes from another file or folder', takes_field=True)
+          'Whether the value (or tag) comes from another file or folder', takes_field=True)
 def _inherited(key, env):
     return env.provenance(key)[3]
+
+
+@function('origin', [('field', 'field')], 'any', 'Field',
+          'Where the value (or tag) came from: this path, or the folder or file it was '
+          'inherited from (a list if several)', takes_field=True)
+def _origin(key, env):
+    return env.origin(key)
+
+
+@function('inheritable', [('field', 'field')], 'bool', 'Field',
+          'Whether a rule set the value (or tag) here to be passed on to other files', takes_field=True)
+def _inheritable(key, env):
+    return env.inheritable(key)
+
+
+@function('item', [('list', 'list'), ('index', 'number')], 'any', 'List',
+          'The item at a position: 0 is the first, -1 the last')
+def _item(v, i):
+    i = _num(i)
+    if i is MISSING:
+        return MISSING
+    seq = v if isinstance(v, (list, tuple)) else [v]
+    try:
+        return seq[int(i)]
+    except IndexError:
+        return MISSING
 
 
 @function('type_of', [('value', 'any')], 'text', 'Field', 'text, number, bool, list or none')
@@ -513,23 +593,45 @@ def _op(op, args, env):
 class Env:
     """What an expression sees for one path. *field_reader(key, path)*
     returns a value, MISSING or PENDING; *provenance_reader(key, path)*
-    returns (source, backing, writable, inherited)."""
+    returns (source, backing, writable, inherited); *origin_reader(key,
+    path)* returns (origin, inheritable). *tags* maps a tag to the set of
+    paths that have it. *vars* holds context values (:data:`VARS`)."""
 
-    __slots__ = ('path', 'tags', '_read', '_prov')
+    __slots__ = ('path', 'tags', '_read', '_prov', '_origin', 'vars')
 
-    def __init__(self, path, tags, field_reader, provenance_reader):
+    def __init__(self, path, tags, field_reader, provenance_reader, origin_reader=None, vars=None):
         self.path, self.tags = path, tags
-        self._read, self._prov = field_reader, provenance_reader
+        self._read, self._prov, self._origin = field_reader, provenance_reader, origin_reader
+        self.vars = vars or {}
+
+    def at(self, path) -> 'Env':
+        return Env(path, self.tags, self._read, self._prov, self._origin, self.vars)
 
     def field(self, key):
+        if key.startswith('#'):
+            return self.has_tag(key[1:])
         return self._read(key, self.path)
 
     def provenance(self, key):
         return self._prov(key, self.path)
 
+    def origin(self, key):
+        return self._origin(key, self.path)[0] if self._origin else MISSING
+
+    def inheritable(self, key) -> bool:
+        return self._origin(key, self.path)[1] if self._origin else False
+
     def has_tag(self, tag) -> bool:
         s = self.tags.get(tag)
         return bool(s) and self.path in s
+
+
+def node_path(v) -> str | None:
+    """A value used as a node, as an index path ('' is the root)."""
+    if v is MISSING or v is PENDING or isinstance(v, (bool, list, tuple)):
+        return None
+    t = posixpath.normpath('/' + _text(v).strip().strip('/'))
+    return '' if t == '/' else t
 
 
 def evaluate(e: Expr, env: Env):
@@ -537,6 +639,24 @@ def evaluate(e: Expr, env: Env):
         return e.value
     if isinstance(e, Field):
         return env.field(e.key)
+    if isinstance(e, Var):
+        if e.name == 'this':
+            return env.path
+        v = env.vars.get(e.name, MISSING)
+        if e.index is not None:
+            if not isinstance(v, (list, tuple)):
+                return MISSING
+            try:
+                return v[e.index]
+            except IndexError:
+                return MISSING
+        return list(v) if isinstance(v, tuple) else v
+    if isinstance(e, At):
+        n = evaluate(e.node, env)
+        if n is PENDING:
+            return PENDING
+        p = node_path(n)
+        return MISSING if p is None else evaluate(e.body, env.at(p))
     if isinstance(e, TagRef):
         return env.has_tag(e.tag)
     if isinstance(e, Op):
@@ -550,6 +670,8 @@ def evaluate(e: Expr, env: Env):
             return f.impl(args, env)
         if f.takes_field:
             a = e.args[0] if e.args else None
+            if isinstance(a, TagRef):
+                return f.impl('#' + a.tag, env)
             return f.impl(a.key, env) if isinstance(a, Field) else MISSING
         vals = [evaluate(a, env) for a in e.args]
         if any(v is PENDING for v in vals):
@@ -601,6 +723,10 @@ def type_of(e: Expr, field_type=lambda key: 'any') -> str:
         return f.returns if f else 'any'
     if isinstance(e, Template):
         return 'text'
+    if isinstance(e, Var):
+        return var_type(e)
+    if isinstance(e, At):
+        return type_of(e.body, field_type)
     return e.want if isinstance(e, Hole) else 'any'
 
 

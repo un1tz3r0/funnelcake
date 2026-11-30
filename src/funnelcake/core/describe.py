@@ -9,7 +9,8 @@ token is ``(kind, text)`` with kind one of:
     pattern  a glob, mime type or relative path
     regex    a regular expression
     tag      a tag name
-    sym      a symbol: → ＋ − ✕ ■
+    sym      a symbol: → ＋ − ✕ ■ ⤓ ⤒ ⇅
+    var      a context value (this, origin, from[0], ...)
     field    a metadata field key (namespace.name)
     fn       a function name
     lit      a literal value in an expression
@@ -65,6 +66,11 @@ def expression(e: E.Expr, outer: bool = True) -> list[Token]:
         return [('word', 'tagged'), ('tag', e.tag)]
     if isinstance(e, E.Hole):
         return [('hole', '…')]
+    if isinstance(e, E.Var):
+        return [('var', E.var_label(e))]
+    if isinstance(e, E.At):
+        out = expression(e.body, False) + [('word', 'of')] + expression(e.node, False)
+        return out if outer else [('dim', '(')] + out + [('dim', ')')]
     if isinstance(e, E.Call):
         out: list[Token] = [('fn', e.fn), ('dim', '(')]
         f = E.FUNCTIONS.get(e.fn)
@@ -144,6 +150,21 @@ def target(a: P.Action) -> list[Token]:
     return [('dim', 'to')] + where + [('dim', 'and everything inside')]
 
 
+INHERIT_SYM = {'down': '⤓', 'up': '⤒', 'both': '⇅'}
+INHERIT_WORDS = {'down': 'passed down', 'up': 'passed up', 'both': 'passed up and down'}
+
+
+def inherit(h: P.Inherit | None) -> list[Token]:
+    if h is None:
+        return []
+    out: list[Token] = [('sym', INHERIT_SYM.get(h.direction, '⤓')), ('word', INHERIT_WORDS.get(h.direction, ''))]
+    if h.depth:
+        out.append(('dim', f'{h.depth} level' + ('s' if h.depth != 1 else '')))
+    if h.cond is not None:
+        out += [('word', 'while')] + expression(h.cond)
+    return out
+
+
 def action(a: P.Action) -> list[Token]:
     if a.op == P.ADD:
         head = [('sym', '＋')] + _tags(a.tags, ',')
@@ -156,7 +177,7 @@ def action(a: P.Action) -> list[Token]:
             expression(a.value or E.Hole())
     else:
         head = [('sym', '■'), ('word', 'stop')]
-    return head + target(a)
+    return head + target(a) + inherit(a.inherit)
 
 
 def rule(r: P.Rule) -> list[Token]:

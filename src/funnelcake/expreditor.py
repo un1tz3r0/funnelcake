@@ -12,7 +12,11 @@ by the type the slot needs, so only valid expressions can be built:
 * functions, which arrive with empty slots for their arguments,
 * operators, which wrap the chip clicked (``year(…)`` becomes
   ``year(…) < …``),
-* "Text with fields" templates such as ``Music/{audio.artist}``.
+* "Text with fields" templates such as ``Music/{audio.artist}``,
+* context values (``this``; in inheritance conditions also ``origin``,
+  ``from[0]``, ``depth``, ``direction``),
+* "… of another file or folder", which evaluates the chip clicked at
+  another node (``audio.album of parent(this)``).
 """
 
 from __future__ import annotations
@@ -51,12 +55,17 @@ def replace_at(e: E.Expr, path: tuple, new: E.Expr) -> E.Expr:
         parts = list(e.parts)
         parts[i] = replace_at(parts[i], rest, new) if isinstance(parts[i], E.Expr) else new
         return E.Template(tuple(parts))
+    if isinstance(e, E.At):
+        # Child 0 is the expression, child 1 the node it is evaluated at.
+        if i == 0:
+            return E.At(e.node, replace_at(e.body, rest, new))
+        return E.At(replace_at(e.node, rest, new), e.body)
     return e
 
 
 def node_at(e: E.Expr, path: tuple):
     for i in path:
-        if isinstance(e, (E.Call, E.Op)):
+        if isinstance(e, (E.Call, E.Op, E.At)):
             e = e.args[i] if i < len(e.args) else E.Hole()
         elif isinstance(e, E.Template):
             e = e.parts[i]
@@ -79,6 +88,9 @@ def slot_type(root: E.Expr, path: tuple, want: str) -> str:
         elif isinstance(e, E.Template):
             t = 'text'
             e = e.parts[i]
+        elif isinstance(e, E.At):
+            t = t if i == 0 else 'text'
+            e = e.args[i]
     return t
 
 
@@ -160,10 +172,11 @@ class ExprEditor(Gtk.Box):
     """Edits one expression. *on_change(expr)* is called after each edit;
     *context()* returns (known tags, known variable keys)."""
 
-    def __init__(self, expr: E.Expr, want: str, on_change, context=lambda: ((), ())):
+    def __init__(self, expr: E.Expr, want: str, on_change, context=lambda: ((), ()), inheritance=False):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.add_css_class('expr-editor')
         self.expr, self.want, self.on_change, self.context = expr, want, on_change, context
+        self.inheritance = inheritance  # offer direction, depth, from and origin
         self.wrap = Adw.WrapBox(child_spacing=3, line_spacing=4)
         self.append(self.wrap)
         self.status = Gtk.Label(xalign=0, wrap=True, css_classes=['caption', 'dim-label'])
@@ -216,6 +229,13 @@ class ExprEditor(Gtk.Box):
             self._chip(f'<span alpha="70%">{esc(ns)}.</span><b>{esc(name)}</b>', 'field', path, into)
         elif isinstance(e, E.TagRef):
             self._chip(f'<span alpha="70%">tagged</span> <b>#{esc(e.tag)}</b>', 'tag', path, into)
+        elif isinstance(e, E.Var):
+            self._chip(f'<i><b>{esc(E.var_label(e))}</b></i>', 'var', path, into)
+        elif isinstance(e, E.At):
+            group = self._group(into, 'at')
+            self._emit(e.body, path + (0,), group)
+            self._chip('<b>of</b>', 'op', path, group)
+            self._emit(e.node, path + (1,), group)
         elif isinstance(e, E.Call):
             group = self._group(into, 'call')
             self._chip(f'<b>{esc(e.fn)}</b>', 'fn', path, group)
@@ -355,6 +375,13 @@ class ExprEditor(Gtk.Box):
             for k in variables:
                 out.append(_Choice('Variables', f'<span alpha="70%">var.</span><b>{esc(k[4:])}</b>', '',
                                    lambda _t, k=k: E.Field(k)))
+            out.append(_Choice('Tags', '<span alpha="70%">tag</span> <b>#…</b>',
+                               'Type the tag name above, then pick this',
+                               lambda _t: E.TagRef(_t.lstrip('#')) if _t else E.Hole('field'), 'tag new',
+                               always=True))
+            for t in tags:
+                out.append(_Choice('Tags', f'<span alpha="70%">tag</span> <b>#{esc(t)}</b>', '',
+                                   lambda _t, t=t: E.TagRef(t), f'tag {t}'))
             return out
         if want in ('bool', 'any'):
             out.append(_Choice('Values', '<tt>true</tt>', '', lambda _t: E.Lit(True)))
@@ -364,6 +391,42 @@ class ExprEditor(Gtk.Box):
                                lambda _t: E.Template(('', E.Hole('text'))), 'template text fields'))
         if not isinstance(node, E.Hole):
             out.append(_Choice('Values', '<b>Clear</b>', 'Empty this slot', lambda _t: E.Hole(want), 'clear remove'))
+        if isinstance(node, E.At):
+            out.append(_Choice('Values', '<b>Remove “of”</b>', 'Evaluate it here again',
+                               lambda _t: node.body, 'remove of unwrap'))
+        # Context values: this, and for inheritance conditions the rest.
+        for name, (vt, label, doc, inh) in E.VARS.items():
+            if inh and not self.inheritance:
+                continue
+            if name == 'from':
+                for idx, what in ((0, 'the node it would come from (nearest)'), (1, 'the one before that')):
+                    if E.compatible('text', want):
+                        out.append(_Choice('Context', f'<i><b>from[{idx}]</b></i>', f'Inheritance: {what}',
+                                           lambda _t, i=idx: E.Var('from', i), f'from {idx} context'))
+            if E.compatible(vt, want):
+                out.append(_Choice('Context', f'<i><b>{esc(label)}</b></i>', doc,
+                                   lambda _t, n=name: E.Var(n), f'{name} context {doc}'))
+            elif want == 'bool':
+                out.append(_Choice('Compare a value', f'<i><b>{esc(label)}</b></i> <b>=</b> …',
+                                   f'{doc}; change = to <, ≥… after',
+                                   lambda _t, n=name: E.Op('==', (E.Var(n), E.Hole())),
+                                   f'{name} context compare {doc}'))
+        cur = node if not isinstance(node, E.Hole) else E.Hole(want)
+        if not isinstance(node, E.At):
+            out.append(_Choice('Another file or folder', '… <b>of</b> <i>its folder</i>',
+                               'Evaluate this at the folder it is in',
+                               lambda _t, c=cur: E.At(E.Call('parent', (E.Var('this'),)), c),
+                               'of parent folder another other'))
+            if self.inheritance:
+                out.append(_Choice('Another file or folder', '… <b>of</b> <i>from[0]</i>',
+                                   'Evaluate this at the node the value would come from',
+                                   lambda _t, c=cur: E.At(E.Var('from', 0), c), 'of from another'))
+                out.append(_Choice('Another file or folder', '… <b>of</b> <i>origin</i>',
+                                   'Evaluate this where the value started',
+                                   lambda _t, c=cur: E.At(E.Var('origin'), c), 'of origin another'))
+            out.append(_Choice('Another file or folder', '… <b>of</b> …',
+                               'Evaluate this at a path you choose',
+                               lambda _t, c=cur: E.At(E.Hole('text'), c), 'of another other path'))
         if isinstance(node, E.Op) and node.op != 'not':
             # Clicking an operator: swap it, keeping both sides.
             for op, (ret, params, sym) in E.OPS.items():
